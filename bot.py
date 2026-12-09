@@ -1,0 +1,398 @@
+from __future__ import annotations
+
+import asyncio
+import html
+import logging
+import re
+import shutil
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+
+from telethon import Button, TelegramClient, events
+from telethon import utils as tl_utils
+from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
+
+import downloader as dl
+from config import Config
+from db import DB
+from strings import t
+from updater import restart, update_ytdlp
+from utils import ProgressEditor, bar, fmt_dur, fmt_size
+
+log = logging.getLogger(__name__)
+
+URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
+PENDING_TTL = 1800  # seconds a quality menu stays valid
+
+
+@dataclass
+class Pending:
+    user_id: int
+    chat_id: int
+    reply_to: int
+    url: str
+    meta: dict
+    created: float = field(default_factory=time.time)
+
+
+@dataclass
+class Job:
+    user_id: int
+    cancel: threading.Event
+    task: asyncio.Task | None = None
+
+
+class VideoBot:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.db = DB(cfg.db_path)
+        self.client = TelegramClient(str(cfg.session_path), cfg.api_id, cfg.api_hash)
+        self.client.parse_mode = "html"
+        self.sem = asyncio.Semaphore(cfg.max_concurrent)
+        self.pending: dict[str, Pending] = {}
+        self.jobs: dict[str, Job] = {}
+        self.commands = {
+            "/start": self.cmd_start,
+            "/help": self.cmd_help,
+            "/stats": self.cmd_stats,
+            "/update": self.cmd_update,
+        }
+        self.client.add_event_handler(self.on_message, events.NewMessage(incoming=True))
+        self.client.add_event_handler(self.on_callback, events.CallbackQuery())
+
+    # ------------------------------------------------------------ helpers
+    def tr(self, key: str, **kw) -> str:
+        return t(self.cfg.lang, key, **kw)
+
+    def is_admin(self, uid: int) -> bool:
+        return uid in self.cfg.admin_ids
+
+    def is_allowed(self, uid: int) -> bool:
+        return not self.cfg.allowed_ids or uid in self.cfg.allowed_ids or self.is_admin(uid)
+
+    @property
+    def max_bytes(self) -> int:
+        return self.cfg.max_file_mb * 1024 * 1024
+
+    def _purge_pending(self) -> None:
+        now = time.time()
+        for k in [k for k, p in self.pending.items() if now - p.created > PENDING_TTL]:
+            del self.pending[k]
+
+    def _caption(self, p: Pending) -> str:
+        title = html.escape(p.meta["title"][:200])
+        return f'{title}\n🔗 <a href="{html.escape(p.meta["url"], quote=True)}">Source</a>'
+
+    async def notify_admins(self, text: str) -> None:
+        for uid in self.cfg.admin_ids:
+            try:
+                await self.client.send_message(uid, text)
+            except Exception as e:
+                log.debug("admin notify failed for %s: %s", uid, e)
+
+    # ------------------------------------------------------------ lifecycle
+    async def run(self) -> None:
+        await self.client.start(bot_token=self.cfg.bot_token)
+        me = await self.client.get_me()
+        log.info("Started as @%s", me.username)
+        await self.notify_admins(f"✅ Bot started (@{me.username})")
+        if self.cfg.ytdlp_update_hours > 0:
+            asyncio.create_task(self._auto_update_loop())
+        await self.client.run_until_disconnected()
+
+    async def _auto_update_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self.cfg.ytdlp_update_hours * 3600)
+            try:
+                changed, old, new = await update_ytdlp()
+            except Exception as e:
+                log.warning("auto-update failed: %s", e)
+                continue
+            if changed:
+                await self.notify_admins(f"🔄 yt-dlp updated: {old} → {new}. Restarting when idle…")
+                await self._restart_when_idle()
+
+    async def _restart_when_idle(self) -> None:
+        while self.jobs:
+            await asyncio.sleep(10)
+        restart()
+
+    # ------------------------------------------------------------ message router
+    async def on_message(self, event: events.NewMessage.Event) -> None:
+        if event.out or not event.sender_id:
+            return
+        text = (event.raw_text or "").strip()
+        if not text:
+            return
+        uid = event.sender_id
+        if not self.is_allowed(uid):
+            if event.is_private:
+                await event.reply(self.tr("not_allowed", uid=uid))
+            return
+        sender = await event.get_sender()
+        self.db.touch_user(uid, getattr(sender, "first_name", "") or "")
+
+        if text.startswith("/"):
+            cmd, _, arg = text.partition(" ")
+            cmd = cmd.split("@")[0].lower()
+            if cmd in ("/dl", "/download"):
+                await self.handle_link(event, arg)
+            elif cmd in self.commands:
+                await self.commands[cmd](event, arg.strip())
+            return
+        if event.is_private:
+            await self.handle_link(event, text)
+
+    # ------------------------------------------------------------ commands
+    async def cmd_start(self, event, arg: str) -> None:
+        await event.reply(self.tr("start"))
+
+    async def cmd_help(self, event, arg: str) -> None:
+        await event.reply(self.tr("help", max_mb=self.cfg.max_file_mb))
+
+    async def cmd_stats(self, event, arg: str) -> None:
+        if not self.is_admin(event.sender_id):
+            return
+        s = self.db.stats()
+        disk = shutil.disk_usage(self.cfg.download_dir)
+        await event.reply(
+            "📊 <b>Stats</b>\n"
+            f"👥 Users: {s['users']}\n"
+            f"⬇️ Downloads: {s['downloads']} (today {s['today']})\n"
+            f"🗂 Cached files: {s['cached']}\n"
+            f"⚙️ Active jobs: {len(self.jobs)}\n"
+            f"💾 Disk free: {fmt_size(disk.free)}"
+        )
+
+    async def cmd_update(self, event, arg: str) -> None:
+        if not self.is_admin(event.sender_id):
+            return
+        msg = await event.reply("🔄 Updating yt-dlp…")
+        try:
+            changed, old, new = await update_ytdlp()
+        except Exception as e:
+            await msg.edit(f"❌ Update failed:\n<code>{html.escape(str(e))}</code>")
+            return
+        if not changed:
+            await msg.edit(f"✅ Already on the latest version ({html.escape(new)}).")
+            return
+        await msg.edit(f"✅ Updated {html.escape(old)} → {html.escape(new)}. Restarting when idle…")
+        await self._restart_when_idle()
+
+    # ------------------------------------------------------------ link → quality menu
+    async def handle_link(self, event, text: str) -> None:
+        m = URL_RE.search(text or "")
+        if not m:
+            await event.reply(self.tr("no_link"))
+            return
+        url = m.group(0)
+        uid = event.sender_id
+        is_admin = self.is_admin(uid)
+
+        if self.cfg.daily_limit and not is_admin and self.db.usage_today(uid) >= self.cfg.daily_limit:
+            await event.reply(self.tr("daily_limit", n=self.cfg.daily_limit))
+            return
+
+        msg = await event.reply(self.tr("fetching"))
+        try:
+            info = await asyncio.to_thread(dl.fetch_info, url, self.cfg)
+        except Exception as e:
+            await msg.edit(self.tr("fetch_failed", err=html.escape(dl.clean_error(e))))
+            return
+
+        if info.get("is_live"):
+            await msg.edit(self.tr("live"))
+            return
+        dur = info.get("duration") or 0
+        if self.cfg.max_duration_min and dur > self.cfg.max_duration_min * 60 and not is_admin:
+            await msg.edit(self.tr("too_long", max_min=self.cfg.max_duration_min))
+            return
+
+        meta = {
+            "title": info.get("title") or "video",
+            "uploader": info.get("uploader") or info.get("channel") or "–",
+            "duration": dur,
+            "url": info.get("webpage_url") or url,
+            "key": f"{info.get('extractor_key', 'x')}:{info.get('id') or url}",
+            "options": dl.quality_options(info, self.max_bytes),
+        }
+        self._purge_pending()
+        token = uuid.uuid4().hex[:8]
+        self.pending[token] = Pending(uid, event.chat_id, event.message.id, url, meta)
+
+        rows, row = [], []
+        for o in meta["options"]:
+            label = o["label"] + (f" · {fmt_size(o['size'])}" if o["size"] else "")
+            row.append(Button.inline(label, data=f"v:{token}:{o['height'] or 'best'}".encode()))
+            if len(row) == 2:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        rows.append([Button.inline(self.tr("btn_audio"), data=f"a:{token}".encode())])
+        rows.append([Button.inline(self.tr("btn_cancel"), data=f"x:{token}".encode())])
+
+        await msg.edit(
+            self.tr(
+                "choose",
+                title=html.escape(meta["title"][:150]),
+                uploader=html.escape(meta["uploader"][:60]),
+                dur=fmt_dur(dur),
+            ),
+            buttons=rows,
+        )
+
+    # ------------------------------------------------------------ button presses
+    async def on_callback(self, event: events.CallbackQuery.Event) -> None:
+        parts = event.data.decode(errors="ignore").split(":")
+        if len(parts) < 2:
+            return
+        kind, token = parts[0], parts[1]
+        uid = event.sender_id
+
+        if kind == "x":
+            job = self.jobs.get(token)
+            pend = self.pending.get(token)
+            owner = job.user_id if job else (pend.user_id if pend else None)
+            if owner is None:
+                await event.answer(self.tr("expired"), alert=True)
+            elif owner != uid and not self.is_admin(uid):
+                await event.answer(self.tr("not_yours"), alert=True)
+            elif job:
+                job.cancel.set()
+                if job.task:
+                    job.task.cancel()
+                await event.answer()
+            else:
+                self.pending.pop(token, None)
+                await event.answer()
+                await event.edit(self.tr("cancelled"))
+            return
+
+        if kind not in ("v", "a"):
+            return
+        pend = self.pending.get(token)
+        if not pend:
+            await event.answer(self.tr("expired"), alert=True)
+            return
+        if pend.user_id != uid:
+            await event.answer(self.tr("not_yours"), alert=True)
+            return
+        del self.pending[token]
+
+        mode = "audio" if kind == "a" else "video"
+        height = None
+        if kind == "v" and len(parts) > 2 and parts[2].isdigit():
+            height = int(parts[2])
+
+        await event.answer()
+        msg = await event.get_message()
+        job = Job(uid, threading.Event())
+        self.jobs[token] = job
+        job.task = asyncio.create_task(self.run_job(token, pend, mode, height, msg, job.cancel))
+
+    # ------------------------------------------------------------ the actual work
+    async def run_job(self, token: str, pend: Pending, mode: str, height, msg, cancel) -> None:
+        cfg = self.cfg
+        loop = asyncio.get_running_loop()
+        cancel_btn = [[Button.inline(self.tr("btn_cancel"), data=f"x:{token}".encode())]]
+        editor = ProgressEditor(msg, loop, cancel_btn)
+        workdir = cfg.download_dir / token
+        key = f"{pend.meta['key']}:{mode}:{height or 'best'}"
+
+        try:
+            # 1) cache hit → instant resend, no download
+            cached = self.db.cache_get(key)
+            if cached:
+                try:
+                    await self.client.send_file(
+                        pend.chat_id, cached, caption=self._caption(pend), reply_to=pend.reply_to
+                    )
+                    self.db.add_usage(pend.user_id)
+                    await msg.delete()
+                    return
+                except Exception as e:
+                    log.info("stale cache entry %s (%s) — re-downloading", key, e)
+                    self.db.cache_delete(key)
+
+            # 2) download (limited by semaphore)
+            if self.sem.locked():
+                await editor.force(self.tr("queued"))
+            else:
+                await editor.force(self.tr("downloading", bar=bar(0), pct=0, speed="–", eta="–"))
+
+            def on_progress(kind: str, pct: float, speed, eta) -> None:  # runs in worker thread
+                if kind == "pp":
+                    editor.push(self.tr("processing"), force=True)
+                else:
+                    editor.push(self.tr(
+                        "downloading", bar=bar(pct), pct=int(pct),
+                        speed=(fmt_size(speed) + "/s") if speed else "–", eta=fmt_dur(eta),
+                    ))
+
+            async with self.sem:
+                workdir.mkdir(parents=True, exist_ok=True)
+                res = await asyncio.to_thread(
+                    dl.download, pend.url, mode, height, workdir, cfg, cancel, on_progress
+                )
+
+            if res.size > self.max_bytes:
+                raise dl.TooBig()
+
+            # 3) upload via MTProto (up to ~2 GB)
+            await editor.force(self.tr("uploading", bar=bar(0), pct=0))
+
+            def up_cb(sent: int, total: int) -> None:
+                pct = sent / total * 100 if total else 0
+                editor.push(self.tr("uploading", bar=bar(pct), pct=int(pct)))
+
+            as_audio = mode == "audio" or res.width == 0
+            if as_audio:
+                attrs = [DocumentAttributeAudio(
+                    duration=int(res.duration), title=res.title[:60],
+                    performer=(pend.meta["uploader"] if pend.meta["uploader"] != "–" else None),
+                )]
+            else:
+                attrs = [DocumentAttributeVideo(
+                    duration=int(res.duration), w=res.width, h=res.height, supports_streaming=True
+                )]
+
+            sent = await self.client.send_file(
+                pend.chat_id, str(res.path),
+                caption=self._caption(pend),
+                thumb=str(res.thumb) if res.thumb else None,
+                attributes=attrs,
+                supports_streaming=not as_audio,
+                force_document=False,
+                reply_to=pend.reply_to,
+                progress_callback=up_cb,
+            )
+
+            # 4) remember the Telegram file_id so the same video is instant next time
+            try:
+                self.db.cache_put(key, tl_utils.pack_bot_file_id(sent.media))
+            except Exception as e:
+                log.debug("cache store failed: %s", e)
+
+            self.db.add_usage(pend.user_id)
+            await msg.delete()
+
+        except (asyncio.CancelledError, dl.Cancelled):
+            await self._safe_edit(msg, self.tr("cancelled"))
+        except dl.TooBig:
+            await self._safe_edit(msg, self.tr("too_big", max_mb=cfg.max_file_mb))
+        except Exception as e:
+            log.exception("job %s failed", token)
+            await self._safe_edit(msg, self.tr("dl_failed", err=html.escape(dl.clean_error(e))))
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+            self.jobs.pop(token, None)
+
+    @staticmethod
+    async def _safe_edit(msg, text: str) -> None:
+        try:
+            await msg.edit(text, buttons=None)
+        except Exception:
+            pass

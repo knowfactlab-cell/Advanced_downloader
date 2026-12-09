@@ -1,0 +1,240 @@
+"""yt-dlp wrapper: metadata, quality options, download + post-processing."""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import subprocess
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+import yt_dlp
+
+from config import Config
+
+log = logging.getLogger(__name__)
+
+STD_HEIGHTS = (1080, 720, 480, 360)
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+class Cancelled(Exception):
+    pass
+
+
+class TooBig(Exception):
+    pass
+
+
+@dataclass
+class Result:
+    path: Path
+    thumb: Path | None
+    title: str
+    duration: float
+    width: int
+    height: int
+    size: int
+
+
+def clean_error(e: Exception) -> str:
+    return _ANSI.sub("", str(e)).replace("ERROR: ", "").strip()[:300]
+
+
+def _base_opts(cfg: Config) -> dict:
+    opts = {
+        "quiet": True,
+        "noprogress": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "playlist_items": "1",
+        "retries": 3,
+        "socket_timeout": 30,
+    }
+    if cfg.cookies_file and Path(cfg.cookies_file).is_file():
+        opts["cookiefile"] = cfg.cookies_file
+    return opts
+
+
+# ---------------------------------------------------------------- metadata
+def fetch_info(url: str, cfg: Config) -> dict:
+    with yt_dlp.YoutubeDL({**_base_opts(cfg), "skip_download": True}) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if info and info.get("_type") == "playlist":
+        entries = [e for e in (info.get("entries") or []) if e]
+        if not entries:
+            raise yt_dlp.utils.DownloadError("Playlist is empty")
+        info = entries[0]
+    if not info:
+        raise yt_dlp.utils.DownloadError("No video found")
+    return info
+
+
+def _has_v(f: dict) -> bool:
+    return f.get("vcodec") not in (None, "none")
+
+
+def _has_a(f: dict) -> bool:
+    return f.get("acodec") not in (None, "none")
+
+
+def _fsize(f: dict) -> int | None:
+    return f.get("filesize") or f.get("filesize_approx")
+
+
+def estimate_size(info: dict, height: int | None) -> int | None:
+    fmts = info.get("formats") or []
+    vids = [f for f in fmts if _has_v(f) and (height is None or (f.get("height") or 0) <= height)]
+    if not vids:
+        return None
+    best = max(vids, key=lambda f: (f.get("height") or 0, f.get("tbr") or 0))
+    size = _fsize(best)
+    if size is None:
+        return None
+    if not _has_a(best):
+        auds = [f for f in fmts if _has_a(f) and not _has_v(f) and _fsize(f)]
+        if auds:
+            size += _fsize(max(auds, key=lambda f: f.get("tbr") or 0))
+    return size
+
+
+def quality_options(info: dict, max_bytes: int) -> list[dict]:
+    """[{height: int|None, label: str, size: int|None}] — None height == best."""
+    heights = [f["height"] for f in (info.get("formats") or []) if f.get("height") and _has_v(f)]
+    top = max(heights, default=0)
+    candidates = [(None, f"Best ({top}p)" if top else "Best")]
+    candidates += [(h, f"{h}p") for h in STD_HEIGHTS if top and h < top]
+    out = []
+    for h, label in candidates:
+        size = estimate_size(info, h)
+        if size and size > max_bytes:
+            continue
+        out.append({"height": h, "label": label, "size": size})
+    return out
+
+
+# ---------------------------------------------------------------- download
+def _format_selector(height: int | None) -> str:
+    if height is None:
+        return "bv*+ba/b"
+    return f"bv*[height<={height}]+ba/b[height<={height}]/b"
+
+
+def _probe(path: Path) -> tuple[float, int, int]:
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)],
+            capture_output=True, text=True, timeout=60,
+        )
+        data = json.loads(out.stdout or "{}")
+        v = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), {})
+        return (
+            float(data.get("format", {}).get("duration") or 0),
+            int(v.get("width") or 0),
+            int(v.get("height") or 0),
+        )
+    except Exception:
+        return 0.0, 0, 0
+
+
+def _small_thumb(src: Path) -> Path | None:
+    dst = src.with_name("thumb_small.jpg")
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
+             "-vf", "scale='min(320,iw)':-2", "-q:v", "5", str(dst)],
+            capture_output=True, timeout=60,
+        )
+        return dst if r.returncode == 0 and dst.exists() else None
+    except Exception:
+        return None
+
+
+def _pick_output(workdir: Path, info: dict) -> Path | None:
+    for rd in info.get("requested_downloads") or []:
+        p = Path(rd.get("filepath") or "")
+        if p.is_file():
+            return p
+    files = [p for p in workdir.iterdir()
+             if p.is_file() and p.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp", ".part", ".json"}]
+    return max(files, key=lambda p: p.stat().st_size) if files else None
+
+
+def download(
+    url: str,
+    mode: str,                      # "video" | "audio"
+    height: int | None,
+    workdir: Path,
+    cfg: Config,
+    cancel: threading.Event,
+    on_progress: Callable[[str, float, float | None, float | None], None],
+) -> Result:
+    def hook(d: dict) -> None:
+        if cancel.is_set():
+            raise Cancelled()
+        if d.get("status") == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate")
+            done = d.get("downloaded_bytes") or 0
+            pct = done / total * 100 if total else 0
+            on_progress("dl", pct, d.get("speed"), d.get("eta"))
+
+    def pp_hook(d: dict) -> None:
+        if cancel.is_set():
+            raise Cancelled()
+        if d.get("status") == "started":
+            on_progress("pp", 100, None, None)
+
+    opts = {
+        **_base_opts(cfg),
+        "outtmpl": str(workdir / "%(id).60s.%(ext)s"),
+        "restrictfilenames": True,
+        "progress_hooks": [hook],
+        "postprocessor_hooks": [pp_hook],
+        "writethumbnail": True,
+        "concurrent_fragment_downloads": 4,
+        "max_filesize": cfg.max_file_mb * 1024 * 1024,
+    }
+    pps = [{"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"}]
+
+    if mode == "audio":
+        opts["format"] = "bestaudio/best"
+        pps += [
+            {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"},
+            {"key": "FFmpegMetadata"},
+        ]
+    else:
+        # prefer H.264/AAC in MP4 so Telegram's built-in player works everywhere
+        opts["format"] = _format_selector(height)
+        opts["format_sort"] = ["res", "vcodec:h264", "acodec:aac", "ext:mp4:m4a"]
+        opts["merge_output_format"] = "mp4"
+        pps += [{"key": "FFmpegVideoRemuxer", "preferedformat": "mp4"}]
+    opts["postprocessors"] = pps
+
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+    except Cancelled:
+        raise
+    except Exception as e:
+        if cancel.is_set():
+            raise Cancelled() from e
+        raise
+
+    if info and info.get("_type") == "playlist":
+        info = next(iter([e for e in (info.get("entries") or []) if e]), {})
+
+    path = _pick_output(workdir, info or {})
+    if path is None:
+        raise TooBig()  # yt-dlp skipped it because of max_filesize
+
+    duration, w, h = _probe(path)
+    thumb_src = next(iter(sorted(workdir.glob("*.jpg"))), None)
+    thumb = _small_thumb(thumb_src) if thumb_src else None
+    return Result(
+        path=path, thumb=thumb,
+        title=(info or {}).get("title") or path.stem,
+        duration=duration or float((info or {}).get("duration") or 0),
+        width=w, height=h, size=path.stat().st_size,
+    )

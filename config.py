@@ -1,0 +1,75 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+def _ids(name: str) -> set[int]:
+    raw = os.getenv(name, "").replace(" ", "")
+    return {int(x) for x in raw.split(",") if x.lstrip("-").isdigit()}
+
+
+def _int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
+@dataclass(frozen=True)
+class Config:
+    api_id: int
+    api_hash: str
+    bot_token: str
+    admin_ids: set[int]
+    allowed_ids: set[int]
+    max_file_mb: int
+    max_concurrent: int
+    daily_limit: int
+    max_duration_min: int
+    lang: str
+    cookies_file: str | None
+    ytdlp_update_hours: int
+    data_dir: Path
+    download_dir: Path
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "bot.db"
+
+    @property
+    def session_path(self) -> Path:
+        return self.data_dir / "bot"
+
+
+def load_config() -> Config:
+    missing = [k for k in ("API_ID", "API_HASH", "BOT_TOKEN") if not os.getenv(k)]
+    if missing:
+        raise SystemExit(f"Missing required env vars: {', '.join(missing)} (see .env.example)")
+
+    data_dir = Path(os.getenv("DATA_DIR", "data"))
+    download_dir = Path(os.getenv("DOWNLOAD_DIR", "downloads"))
+    data_dir.mkdir(parents=True, exist_ok=True)
+    download_dir.mkdir(parents=True, exist_ok=True)
+
+    return Config(
+        api_id=int(os.environ["API_ID"]),
+        api_hash=os.environ["API_HASH"],
+        bot_token=os.environ["BOT_TOKEN"],
+        admin_ids=_ids("ADMIN_IDS"),
+        allowed_ids=_ids("ALLOWED_IDS"),
+        max_file_mb=_int("MAX_FILE_MB", 2000),
+        max_concurrent=max(1, _int("MAX_CONCURRENT", 2)),
+        daily_limit=_int("DAILY_LIMIT", 0),
+        max_duration_min=_int("MAX_DURATION_MIN", 0),
+        lang=os.getenv("BOT_LANG", "hi").strip().lower() or "hi",
+        cookies_file=os.getenv("COOKIES_FILE", "").strip() or None,
+        ytdlp_update_hours=_int("YTDLP_UPDATE_HOURS", 24),
+        data_dir=data_dir,
+        download_dir=download_dir,
+    )

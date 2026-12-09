@@ -1,0 +1,5 @@
+telethon>=1.36
+yt-dlp[default]
+yt-dlp-ejs
+python-dotenv>=1.0
+# cryptg   # optional: uncomment for much faster uploads/downloads
