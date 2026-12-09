@@ -132,6 +132,29 @@ def quality_options(info: dict, max_bytes: int) -> list[dict]:
     return out
 
 
+def debug_report(url: str, cfg: Config, referer: str | None = None) -> str:
+    """Run yt-dlp verbosely (no download) and return the tail of its log."""
+    import sys
+
+    cmd = [sys.executable, "-m", "yt_dlp", "-v", "--skip-download", "--no-playlist", "--playlist-items", "1"]
+    try:
+        import curl_cffi  # noqa: F401
+        cmd += ["--impersonate", "chrome"]
+    except Exception:
+        pass
+    if cfg.cookies_file and Path(cfg.cookies_file).is_file():
+        cmd += ["--cookies", cfg.cookies_file]
+    if referer:
+        cmd += ["--referer", referer]
+    cmd.append(url)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        out = (p.stdout + "\n" + p.stderr).strip()
+    except subprocess.TimeoutExpired:
+        out = "Timed out after 120s"
+    return _ANSI.sub("", out)[-3000:]
+
+
 # ---------------------------------------------------------------- download
 def _format_selector(height: int | None) -> str:
     if height is None:

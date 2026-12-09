@@ -60,6 +60,7 @@ class VideoBot:
             "/help": self.cmd_help,
             "/stats": self.cmd_stats,
             "/update": self.cmd_update,
+            "/debug": self.cmd_debug,
         }
         self.client.add_event_handler(self.on_message, events.NewMessage(incoming=True))
         self.client.add_event_handler(self.on_callback, events.CallbackQuery())
@@ -167,6 +168,18 @@ class VideoBot:
             f"⚙️ Active jobs: {len(self.jobs)}\n"
             f"💾 Disk free: {fmt_size(disk.free)}"
         )
+
+    async def cmd_debug(self, event, arg: str) -> None:
+        if not self.is_admin(event.sender_id):
+            return
+        m = URL_RE.search(arg or "")
+        if not m:
+            await event.reply("Usage: <code>/debug https://link</code>")
+            return
+        msg = await event.reply("🔬 Running yt-dlp -v …")
+        ref_m = REF_RE.search(arg)
+        out = await asyncio.to_thread(dl.debug_report, m.group(0), self.cfg, ref_m.group(1) if ref_m else None)
+        await msg.edit(f"<pre>{html.escape(out or '(no output)')}</pre>")
 
     async def cmd_update(self, event, arg: str) -> None:
         if not self.is_admin(event.sender_id):
