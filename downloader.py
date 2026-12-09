@@ -17,7 +17,7 @@ from config import Config
 
 log = logging.getLogger(__name__)
 
-STD_HEIGHTS = (1080, 720, 480, 360)
+STD_HEIGHTS = (2160, 1440, 1080, 720, 480, 360)
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -113,12 +113,16 @@ def estimate_size(info: dict, height: int | None) -> int | None:
     return size
 
 
+def _tag(h: int) -> str:
+    return "4K" if h >= 2160 else "2K" if h >= 1440 else f"{h}p"
+
+
 def quality_options(info: dict, max_bytes: int) -> list[dict]:
     """[{height: int|None, label: str, size: int|None}] — None height == best."""
     heights = [f["height"] for f in (info.get("formats") or []) if f.get("height") and _has_v(f)]
     top = max(heights, default=0)
-    candidates = [(None, f"Best ({top}p)" if top else "Best")]
-    candidates += [(h, f"{h}p") for h in STD_HEIGHTS if top and h < top]
+    candidates = [(None, f"Best ({_tag(top)})" if top else "Best")]
+    candidates += [(h, _tag(h)) for h in STD_HEIGHTS if top and h < top]
     out = []
     for h, label in candidates:
         size = estimate_size(info, h)
