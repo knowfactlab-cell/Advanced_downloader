@@ -4,6 +4,10 @@
 
 ☝️ Button dabao → Colab mein notebook khulega → cells upar se neeche run karo (Secrets mein `API_ID`, `API_HASH`, `BOT_TOKEN` daal dena).
 
+**Purana bot Colab mein chal raha ho?** Ye use karo (background mein chalta hai, environment form mein bharte ho):
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/knowfactlab-cell/Advanced_downloader/blob/main/colab_background.ipynb)
+
 Kisi bhi site (YouTube, Instagram, TikTok, X, Facebook, Reddit… 1000+ via yt-dlp) ka link bhejo, bot video ya MP3 Telegram par bhej deta hai.
 
 ## Features
@@ -50,6 +54,7 @@ python main.py
 | `strings.py` | saare messages (nayi language yahin add karo) |
 | `updater.py` | yt-dlp auto-update |
 | `colab_deploy.ipynb` | Colab one-click deploy notebook |
+| `colab_background.ipynb` | Colab notebook: background run + environment form |
 | `setup_github.sh` | GitHub repo banane + push ka script |
 
 ## Tips
