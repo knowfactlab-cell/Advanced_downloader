@@ -56,6 +56,14 @@ def _base_opts(cfg: Config, referer: str | None = None) -> dict:
     }
     if cfg.cookies_file and Path(cfg.cookies_file).is_file():
         opts["cookiefile"] = cfg.cookies_file
+    # Browser-like TLS fingerprint: gets past Cloudflare-style bot checks (needs curl_cffi)
+    try:
+        import curl_cffi  # noqa: F401
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+
+        opts["impersonate"] = ImpersonateTarget.from_str("chrome")
+    except Exception:
+        pass
     if referer:
         from urllib.parse import urlsplit
         p = urlsplit(referer)

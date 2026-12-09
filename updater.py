@@ -4,7 +4,7 @@ import asyncio
 import os
 import sys
 
-SPEC = "yt-dlp[default]"
+SPEC = "yt-dlp[default,curl-cffi]"
 
 
 async def _run(*args: str) -> tuple[int, str]:
