@@ -44,7 +44,7 @@ def clean_error(e: Exception) -> str:
     return _ANSI.sub("", str(e)).replace("ERROR: ", "").strip()[:300]
 
 
-def _base_opts(cfg: Config) -> dict:
+def _base_opts(cfg: Config, referer: str | None = None) -> dict:
     opts = {
         "quiet": True,
         "noprogress": True,
@@ -56,12 +56,16 @@ def _base_opts(cfg: Config) -> dict:
     }
     if cfg.cookies_file and Path(cfg.cookies_file).is_file():
         opts["cookiefile"] = cfg.cookies_file
+    if referer:
+        from urllib.parse import urlsplit
+        p = urlsplit(referer)
+        opts["http_headers"] = {"Referer": referer, "Origin": f"{p.scheme}://{p.netloc}"}
     return opts
 
 
 # ---------------------------------------------------------------- metadata
-def fetch_info(url: str, cfg: Config) -> dict:
-    with yt_dlp.YoutubeDL({**_base_opts(cfg), "skip_download": True}) as ydl:
+def fetch_info(url: str, cfg: Config, referer: str | None = None) -> dict:
+    with yt_dlp.YoutubeDL({**_base_opts(cfg, referer), "skip_download": True}) as ydl:
         info = ydl.extract_info(url, download=False)
     if info and info.get("_type") == "playlist":
         entries = [e for e in (info.get("entries") or []) if e]
@@ -171,6 +175,7 @@ def download(
     cfg: Config,
     cancel: threading.Event,
     on_progress: Callable[[str, float, float | None, float | None], None],
+    referer: str | None = None,
 ) -> Result:
     def hook(d: dict) -> None:
         if cancel.is_set():
@@ -188,7 +193,7 @@ def download(
             on_progress("pp", 100, None, None)
 
     opts = {
-        **_base_opts(cfg),
+        **_base_opts(cfg, referer),
         "outtmpl": str(workdir / "%(id).60s.%(ext)s"),
         "restrictfilenames": True,
         "progress_hooks": [hook],

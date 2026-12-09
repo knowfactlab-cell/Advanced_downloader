@@ -15,6 +15,7 @@ STRINGS = {
             "3️⃣ Bot video bhej dega\n\n"
             "<b>Commands</b>\n"
             "/dl &lt;link&gt; — link download karo (groups mein)\n"
+            "Site Referer maange to: <code>link ref=https://site.com/page</code>\n"
             "/help — ye message\n\n"
             "ℹ️ Max file size: {max_mb} MB"
         ),
@@ -51,6 +52,7 @@ STRINGS = {
             "3️⃣ The bot sends the file\n\n"
             "<b>Commands</b>\n"
             "/dl &lt;link&gt; — download a link (for groups)\n"
+            "If a site needs a Referer: <code>link ref=https://site.com/page</code>\n"
             "/help — this message\n\n"
             "ℹ️ Max file size: {max_mb} MB"
         ),

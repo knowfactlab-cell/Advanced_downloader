@@ -24,6 +24,7 @@ from utils import ProgressEditor, bar, fmt_dur, fmt_size
 log = logging.getLogger(__name__)
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
+REF_RE = re.compile(r"\bref(?:erer)?\s*=\s*(https?://[^\s<>\"']+)", re.I)
 PENDING_TTL = 1800  # seconds a quality menu stays valid
 
 
@@ -34,6 +35,7 @@ class Pending:
     reply_to: int
     url: str
     meta: dict
+    referer: str | None = None
     created: float = field(default_factory=time.time)
 
 
@@ -187,6 +189,10 @@ class VideoBot:
         if not m:
             await event.reply(self.tr("no_link"))
             return
+        ref_m = REF_RE.search(text)
+        referer = ref_m.group(1) if ref_m else None
+        if referer and m.group(0) == referer:  # first URL was the ref itself
+            m = next((x for x in URL_RE.finditer(text) if x.group(0) != referer), m)
         url = m.group(0)
         uid = event.sender_id
         is_admin = self.is_admin(uid)
@@ -197,7 +203,7 @@ class VideoBot:
 
         msg = await event.reply(self.tr("fetching"))
         try:
-            info = await asyncio.to_thread(dl.fetch_info, url, self.cfg)
+            info = await asyncio.to_thread(dl.fetch_info, url, self.cfg, referer)
         except Exception as e:
             await msg.edit(self.tr("fetch_failed", err=html.escape(dl.clean_error(e))))
             return
@@ -220,7 +226,7 @@ class VideoBot:
         }
         self._purge_pending()
         token = uuid.uuid4().hex[:8]
-        self.pending[token] = Pending(uid, event.chat_id, event.message.id, url, meta)
+        self.pending[token] = Pending(uid, event.chat_id, event.message.id, url, meta, referer)
 
         rows, row = [], []
         for o in meta["options"]:
@@ -336,7 +342,7 @@ class VideoBot:
             async with self.sem:
                 workdir.mkdir(parents=True, exist_ok=True)
                 res = await asyncio.to_thread(
-                    dl.download, pend.url, mode, height, workdir, cfg, cancel, on_progress
+                    dl.download, pend.url, mode, height, workdir, cfg, cancel, on_progress, pend.referer
                 )
 
             dl_secs = max(time.monotonic() - t_dl, 0.001)
