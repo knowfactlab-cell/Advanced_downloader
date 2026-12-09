@@ -332,11 +332,15 @@ class VideoBot:
                         speed=(fmt_size(speed) + "/s") if speed else "–", eta=fmt_dur(eta),
                     ))
 
+            t_dl = time.monotonic()
             async with self.sem:
                 workdir.mkdir(parents=True, exist_ok=True)
                 res = await asyncio.to_thread(
                     dl.download, pend.url, mode, height, workdir, cfg, cancel, on_progress
                 )
+
+            dl_secs = max(time.monotonic() - t_dl, 0.001)
+            log.info("download: %s in %.1fs (%s/s)", fmt_size(res.size), dl_secs, fmt_size(res.size / dl_secs))
 
             if res.size > self.max_bytes:
                 raise dl.TooBig()
@@ -359,6 +363,7 @@ class VideoBot:
                     duration=int(res.duration), w=res.width, h=res.height, supports_streaming=True
                 )]
 
+            t_up = time.monotonic()
             sent = await self.client.send_file(
                 pend.chat_id, str(res.path),
                 caption=self._caption(pend),
@@ -369,6 +374,9 @@ class VideoBot:
                 reply_to=pend.reply_to,
                 progress_callback=up_cb,
             )
+
+            up_secs = max(time.monotonic() - t_up, 0.001)
+            log.info("upload: %s in %.1fs (%s/s)", fmt_size(res.size), up_secs, fmt_size(res.size / up_secs))
 
             # 4) remember the Telegram file_id so the same video is instant next time
             try:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import shutil
 import subprocess
 import threading
 from dataclasses import dataclass
@@ -211,6 +212,11 @@ def download(
         opts["merge_output_format"] = "mp4"
         pps += [{"key": "FFmpegVideoRemuxer", "preferedformat": "mp4"}]
     opts["postprocessors"] = pps
+
+    # many parallel connections = much faster on throttled sites (YouTube etc.)
+    if shutil.which("aria2c"):
+        opts["external_downloader"] = {"dash": "native", "m3u8": "native", "default": "aria2c"}
+        opts["external_downloader_args"] = {"aria2c": ["-x16", "-s16", "-k1M", "--file-allocation=none"]}
 
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
