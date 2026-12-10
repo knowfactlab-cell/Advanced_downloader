@@ -15,6 +15,7 @@ from telethon import utils as tl_utils
 from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
 
 import downloader as dl
+import xh_fallback as xh
 from config import Config
 from db import DB
 from strings import t
@@ -215,11 +216,21 @@ class VideoBot:
             return
 
         msg = await event.reply(self.tr("fetching"))
+        dl_url, dl_ref, urls, options = url, referer, {}, None
         try:
             info = await asyncio.to_thread(dl.fetch_info, url, self.cfg, referer)
         except Exception as e:
-            await msg.edit(self.tr("fetch_failed", err=html.escape(dl.clean_error(e))))
-            return
+            if not xh.matches(url):
+                await msg.edit(self.tr("fetch_failed", err=html.escape(dl.clean_error(e))))
+                return
+            log.info("yt-dlp failed for xHamster link (%s) — trying xhamster_api", dl.clean_error(e))
+            try:
+                info, dl_url, dl_ref, urls, options = await self._xh_fallback(url)
+            except Exception as e2:
+                log.warning("xhamster_api fallback failed: %s", e2)
+                err = f"yt-dlp: {dl.clean_error(e)}\nfallback: {dl.clean_error(e2)}"
+                await msg.edit(self.tr("fetch_failed", err=html.escape(err[:400])))
+                return
 
         if info.get("is_live"):
             await msg.edit(self.tr("live"))
@@ -235,11 +246,12 @@ class VideoBot:
             "duration": dur,
             "url": info.get("webpage_url") or url,
             "key": f"{info.get('extractor_key', 'x')}:{info.get('id') or url}",
-            "options": dl.quality_options(info, self.max_bytes),
+            "options": options or dl.quality_options(info, self.max_bytes),
+            "urls": urls,
         }
         self._purge_pending()
         token = uuid.uuid4().hex[:8]
-        self.pending[token] = Pending(uid, event.chat_id, event.message.id, url, meta, referer)
+        self.pending[token] = Pending(uid, event.chat_id, event.message.id, dl_url, meta, dl_ref)
 
         rows, row = [], []
         for o in meta["options"]:
@@ -262,6 +274,32 @@ class VideoBot:
             ),
             buttons=rows,
         )
+
+    async def _xh_fallback(self, url: str):
+        """Use xhamster_api to find the stream, then let yt-dlp read the playlist."""
+        res = await xh.resolve(url)
+        m3u8, urls, options = res["m3u8"], {}, None
+        if "_TPL_" in m3u8:  # quality placeholder → probe the real ones
+            hmap = await xh.probe_template(m3u8, url)
+            if not hmap:
+                raise RuntimeError("no playable quality found")
+            best = max(hmap)
+            info = await asyncio.to_thread(dl.fetch_info, hmap[best], self.cfg, url)
+            urls = {None: hmap[best], **hmap}
+            options = [{"height": None, "label": f"Best ({dl._tag(best)})", "size": None}]
+            options += [{"height": h, "label": dl._tag(h), "size": None}
+                        for h in sorted(hmap, reverse=True) if h < best]
+            dl_url = hmap[best]
+        else:
+            info = await asyncio.to_thread(dl.fetch_info, m3u8, self.cfg, url)
+            dl_url = m3u8
+        info.update(
+            title=res["title"] or info.get("title"),
+            uploader=res["uploader"] or info.get("uploader"),
+            duration=res["duration"] or info.get("duration"),
+            extractor_key="XHamsterApi", id=res["id"] or info.get("id"), webpage_url=url,
+        )
+        return info, dl_url, url, urls, options
 
     # ------------------------------------------------------------ button presses
     async def on_callback(self, event: events.CallbackQuery.Event) -> None:
@@ -354,8 +392,10 @@ class VideoBot:
             t_dl = time.monotonic()
             async with self.sem:
                 workdir.mkdir(parents=True, exist_ok=True)
+                urls = pend.meta.get("urls") or {}
                 res = await asyncio.to_thread(
-                    dl.download, pend.url, mode, height, workdir, cfg, cancel, on_progress, pend.referer
+                    dl.download, urls.get(height, pend.url) if urls else pend.url, mode,
+                    None if urls else height, workdir, cfg, cancel, on_progress, pend.referer,
                 )
 
             dl_secs = max(time.monotonic() - t_dl, 0.001)

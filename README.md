@@ -64,5 +64,8 @@ python main.py
 - Telegram bots ki limit ~2 GB hai (4 GB sirf Premium *user accounts* ke liye).
 - Sirf wahi content download karo jiska aapko haq ho; site ToS aur local law aapki zimmedari hai.
 
+## xHamster fallback
+Agar yt-dlp xHamster par fail ho, bot `unofficial-api-for-xhamster` (EchterAlsFake) se stream ka address nikaalta hai aur download phir bhi normal pipeline se hota hai. Ye library **AGPLv3** hai: agar aap bot ko public chalate ho, to apne project ko bhi AGPLv3 ke saath open-source rakhna padega (ya library ke author se commercial license lo). Fallback nahi chahiye to `requirements.txt` se wo line hata do.
+
 ## Credits
 Idea aur features in open-source projects se inspired: ssebastianoo/yt-dlp-telegram, tgbot-collection/ytdlbot, nonoo/yt-dlp-telegram-bot. Code naya likha gaya hai.
