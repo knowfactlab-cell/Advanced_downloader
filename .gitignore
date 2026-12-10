@@ -4,3 +4,4 @@ downloads/
 *.session
 __pycache__/
 cookies.txt
+assets/banner*

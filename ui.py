@@ -62,6 +62,7 @@ def admin_screen(tr):
     rows = [
         [_cb(tr("btn_a_stats"), "ad:stats"), _cb(tr("btn_a_update"), "ad:update")],
         [_cb(tr("btn_a_debug"), "ad:debug"), _cb(tr("btn_a_probe"), "ad:probe")],
+        [_cb(tr("btn_a_banner"), "ad:banner"), _cb(tr("btn_a_pic"), "ad:pic")],
         back(tr),
     ]
     return tr("admin_title"), rows

@@ -26,6 +26,7 @@ class DB:
                     user_id INTEGER, day TEXT, count INTEGER DEFAULT 0, PRIMARY KEY(user_id, day));
                 CREATE TABLE IF NOT EXISTS cache(
                     key TEXT PRIMARY KEY, file_id TEXT, created INTEGER);
+                CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT);
                 """
             )
             for col in ("lang TEXT", "pref TEXT"):  # settings columns (added later → migrate)
@@ -41,6 +42,18 @@ class DB:
                 "ON CONFLICT(user_id) DO UPDATE SET name=excluded.name",
                 (uid, name, int(time.time())),
             )
+
+    def get_kv(self, key: str) -> str | None:
+        with self.lock:
+            row = self.conn.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def set_kv(self, key: str, value: str | None) -> None:
+        with self.lock, self.conn:
+            if value is None:
+                self.conn.execute("DELETE FROM kv WHERE key=?", (key,))
+            else:
+                self.conn.execute("INSERT OR REPLACE INTO kv(key, value) VALUES(?,?)", (key, value))
 
     def get_settings(self, uid: int) -> tuple[str | None, str]:
         with self.lock:

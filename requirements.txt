@@ -3,4 +3,5 @@ yt-dlp[default,curl-cffi]
 yt-dlp-ejs
 unofficial-api-for-xhamster   # optional xHamster fallback (AGPLv3)
 python-dotenv>=1.0
+pillow   # profile photo / image handling
 cryptg   # big speed-up for Telegram uploads (native AES)

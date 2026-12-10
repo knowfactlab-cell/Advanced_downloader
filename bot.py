@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from telethon import Button, TelegramClient, events
 from telethon import utils as tl_utils
@@ -21,6 +22,7 @@ import xh_fallback as xh
 from config import Config
 from db import DB
 import ui
+from images import set_profile_photo, to_square_jpeg
 from strings import t
 from updater import restart, update_ytdlp
 from utils import ProgressEditor, bar, fmt_dur, fmt_size
@@ -30,6 +32,7 @@ log = logging.getLogger(__name__)
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
 REF_RE = re.compile(r"\bref(?:erer)?\s*=\s*(https?://[^\s<>\"']+)", re.I)
 PENDING_TTL = 1800  # seconds a quality menu stays valid
+ASSETS = Path(__file__).parent / "assets"
 
 
 @dataclass
@@ -72,6 +75,8 @@ class VideoBot:
             "/update": self.cmd_update,
             "/debug": self.cmd_debug,
             "/probe": self.cmd_probe,
+            "/setpic": self.cmd_setpic,
+            "/setbanner": self.cmd_setbanner,
         }
         self.client.add_event_handler(self.on_message, events.NewMessage(incoming=True))
         self.client.add_event_handler(self.on_callback, events.CallbackQuery())
@@ -210,7 +215,56 @@ class VideoBot:
         sender = await event.get_sender()
         name = html.escape(getattr(sender, "first_name", "") or "friend")
         text, rows = ui.main_menu(self.tr, name, self.is_admin(event.sender_id))
+        media = self.db.get_kv("banner") or (str(ASSETS / "banner.jpg") if (ASSETS / "banner.jpg").is_file() else None)
+        if media:
+            try:
+                sent = await self.client.send_file(event.chat_id, media, caption=text, buttons=rows)
+                if not self.db.get_kv("banner"):  # local file → remember Telegram's file_id
+                    self.db.set_kv("banner", tl_utils.pack_bot_file_id(sent.media))
+                return
+            except Exception as e:
+                log.warning("banner send failed (%s) — falling back to text", e)
+                self.db.set_kv("banner", None)
         await event.reply(text, buttons=rows)
+
+    async def _event_image(self, event):
+        """The photo/image attached to this message, or to the message it replies to."""
+        msgs = [event.message]
+        if getattr(event, "is_reply", False):
+            msgs.append(await event.get_reply_message())
+        for m in msgs:
+            if m and (m.photo or (m.document and (m.document.mime_type or "").startswith("image/"))):
+                return m
+        return None
+
+    async def cmd_setbanner(self, event, arg: str) -> None:
+        if not self.is_admin(event.sender_id):
+            return
+        if arg.lower() == "clear":
+            self.db.set_kv("banner", None)
+            await event.reply(self.tr("banner_cleared"))
+            return
+        m = await self._event_image(event)
+        if m is None or not m.photo:
+            await event.reply(self.tr("banner_need_photo"))
+            return
+        self.db.set_kv("banner", tl_utils.pack_bot_file_id(m.photo))
+        await event.reply(self.tr("banner_saved"))
+
+    async def cmd_setpic(self, event, arg: str) -> None:
+        if not self.is_admin(event.sender_id):
+            return
+        m = await self._event_image(event)
+        if m is not None:
+            data = await m.download_media(file=bytes)
+        elif (ASSETS / "profile.png").is_file():
+            data = (ASSETS / "profile.png").read_bytes()
+        else:
+            await event.reply(self.tr("pic_no_default"))
+            return
+        msg = await event.reply(self.tr("pic_uploading"))
+        ok, err = await asyncio.to_thread(set_profile_photo, self.cfg.bot_token, to_square_jpeg(data))
+        await msg.edit(self.tr("pic_ok") if ok else self.tr("pic_fail", err=html.escape(err or "unknown")))
 
     async def cmd_help(self, event, arg: str) -> None:
         text, rows = ui.help_screen(self.tr, self.cfg.max_file_mb)
@@ -505,6 +559,10 @@ class VideoBot:
                 await self._edit(event, *ui.admin_sub(self.tr, self.tr("admin_debug")))
             elif action == "probe":
                 await self._edit(event, *ui.admin_sub(self.tr, self.tr("admin_probe")))
+            elif action == "banner":
+                await self._edit(event, *ui.admin_sub(self.tr, self.tr("admin_banner")))
+            elif action == "pic":
+                await self._edit(event, *ui.admin_sub(self.tr, self.tr("admin_pic")))
             elif action == "update":
                 await self._edit(event, *ui.admin_sub(self.tr, self.tr("admin_updating")))
                 text = await self._do_update()
