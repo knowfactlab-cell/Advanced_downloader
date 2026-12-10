@@ -47,15 +47,30 @@ class Config:
         return self.data_dir / "bot"
 
 
+def _ensure_dir(path: Path, name: str) -> Path:
+    """Create the folder; on read-only hosts fall back to /tmp so the bot still starts."""
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / ".write_test"
+        probe.write_text("ok")
+        probe.unlink()
+        return path
+    except OSError:
+        import tempfile
+
+        fallback = Path(tempfile.gettempdir()) / "tgvidbot" / name
+        fallback.mkdir(parents=True, exist_ok=True)
+        print(f"[config] '{path}' is not writable -> using {fallback}")
+        return fallback
+
+
 def load_config() -> Config:
     missing = [k for k in ("API_ID", "API_HASH", "BOT_TOKEN") if not os.getenv(k)]
     if missing:
         raise SystemExit(f"Missing required env vars: {', '.join(missing)} (see .env.example)")
 
-    data_dir = Path(os.getenv("DATA_DIR", "data"))
-    download_dir = Path(os.getenv("DOWNLOAD_DIR", "downloads"))
-    data_dir.mkdir(parents=True, exist_ok=True)
-    download_dir.mkdir(parents=True, exist_ok=True)
+    data_dir = _ensure_dir(Path(os.getenv("DATA_DIR") or "data"), "data")
+    download_dir = _ensure_dir(Path(os.getenv("DOWNLOAD_DIR") or "downloads"), "downloads")
 
     return Config(
         api_id=int(os.environ["API_ID"]),
