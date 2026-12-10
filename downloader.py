@@ -155,6 +155,45 @@ def debug_report(url: str, cfg: Config, referer: str | None = None) -> str:
     return _ANSI.sub("", out)[-3000:]
 
 
+async def page_probe(url: str, referer: str | None = None) -> str:
+    """Fetch the page like a Chrome browser and describe what came back (for /probe)."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    from curl_cffi.requests import AsyncSession
+
+    targets = [url]
+    sp = urlsplit(url)
+    if "xhamster" in sp.netloc and sp.netloc not in ("xhamster.com", "www.xhamster.com"):
+        targets.append(urlunsplit((sp.scheme, "xhamster.com", sp.path, sp.query, "")))
+
+    marks = ("just a moment", "cf-chl", "captcha", "m3u8", "window.initials", "age", "country", "login")
+    lines: list[str] = []
+    async with AsyncSession(impersonate="chrome", timeout=25, allow_redirects=True) as s:
+        try:
+            c = await s.get("https://ipinfo.io/country", timeout=10)
+            lines.append(f"server country: {c.text.strip()[:5]}")
+        except Exception:
+            lines.append("server country: ?")
+        for u in targets:
+            try:
+                r = await s.get(u, headers={"Referer": referer} if referer else None)
+                body = r.text or ""
+                low = body.lower()
+                title = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
+                found = [m for m in marks if m in low]
+                text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", re.sub(r"(?is)<(script|style).*?</\1>", " ", body)))
+                lines += [
+                    f"\nGET {u}",
+                    f"status: {r.status_code} | final: {str(r.url)[:120]}",
+                    f"size: {len(body)} bytes | title: {(title.group(1).strip()[:100] if title else '-')}",
+                    f"markers: {', '.join(found) or 'none'}",
+                    f"text: {text.strip()[:250]}",
+                ]
+            except Exception as e:
+                lines += [f"\nGET {u}", f"error: {clean_error(e)}"]
+    return "\n".join(lines)[:3500]
+
+
 # ---------------------------------------------------------------- download
 def _format_selector(height: int | None) -> str:
     if height is None:

@@ -63,6 +63,7 @@ class VideoBot:
             "/stats": self.cmd_stats,
             "/update": self.cmd_update,
             "/debug": self.cmd_debug,
+            "/probe": self.cmd_probe,
         }
         self.client.add_event_handler(self.on_message, events.NewMessage(incoming=True))
         self.client.add_event_handler(self.on_callback, events.CallbackQuery())
@@ -200,6 +201,20 @@ class VideoBot:
         ref_m = REF_RE.search(arg)
         out = await asyncio.to_thread(dl.debug_report, m.group(0), self.cfg, ref_m.group(1) if ref_m else None)
         await msg.edit(f"<pre>{html.escape(out or '(no output)')}</pre>")
+
+    async def cmd_probe(self, event, arg: str) -> None:
+        if not self.is_admin(event.sender_id):
+            return
+        m = URL_RE.search(arg or "")
+        if not m:
+            await event.reply("Usage: <code>/probe https://link</code>")
+            return
+        msg = await event.reply("🔬 Fetching page…")
+        try:
+            out = await dl.page_probe(m.group(0))
+        except Exception as e:
+            out = f"probe failed: {dl.clean_error(e)}"
+        await msg.edit(f"<pre>{html.escape(out)}</pre>")
 
     async def cmd_update(self, event, arg: str) -> None:
         if not self.is_admin(event.sender_id):
