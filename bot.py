@@ -17,6 +17,7 @@ from telethon import Button, TelegramClient, events
 from telethon import utils as tl_utils
 from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
 
+import direct_dl
 import downloader as dl
 import xh_fallback as xh
 from config import Config
@@ -436,11 +437,31 @@ class VideoBot:
             return
 
         msg = await event.reply(self.tr("fetching"))
+
+        # 1) Direct non-video file links (.apk, .txt, .pdf, .zip, etc.)
+        if direct_dl.is_direct_file_url(url):
+            try:
+                fmeta = await asyncio.to_thread(direct_dl.probe_file, url, self.cfg, referer)
+            except Exception as e:
+                await msg.edit(self.tr("fetch_failed", err=html.escape(dl.clean_error(e))))
+                return
+            if fmeta is not None:
+                await self._prepare_file_pending(event, msg, uid, url, fmeta, referer)
+                return
+
         dl_url, dl_ref, urls, options = url, referer, {}, None
         try:
             info = await asyncio.to_thread(dl.fetch_info, url, self.cfg, referer)
         except Exception as e:
             if not xh.matches(url):
+                # Fallback: URL may be an extension-less direct file download (GitHub release, CDN, etc.)
+                try:
+                    fmeta = await asyncio.to_thread(direct_dl.probe_file, url, self.cfg, referer)
+                except Exception:
+                    fmeta = None
+                if fmeta is not None:
+                    await self._prepare_file_pending(event, msg, uid, url, fmeta, referer)
+                    return
                 await msg.edit(self.tr("fetch_failed", err=html.escape(dl.clean_error(e))))
                 return
             canon = xh.canonical_url(url)
@@ -471,6 +492,7 @@ class VideoBot:
             return
 
         meta = {
+            "kind": "video",
             "title": info.get("title") or "video",
             "uploader": info.get("uploader") or info.get("channel") or "–",
             "duration": dur,
@@ -478,6 +500,7 @@ class VideoBot:
             "key": f"{info.get('extractor_key', 'x')}:{info.get('id') or url}",
             "options": options or dl.quality_options(info, self.max_bytes),
             "urls": urls,
+            "streams": dl.extract_stream_links(info, urls),
             "top": max([k for k in urls if k], default=0) or dl.top_height(info),
         }
         self._purge_pending()
@@ -485,13 +508,64 @@ class VideoBot:
         pend = Pending(uid, event.chat_id, event.message.id, dl_url, meta, dl_ref)
         self.pending[token] = pend
 
-        # user chose a fixed download mode in Settings → skip the quality menu
+        # user chose a fixed download mode in Settings → skip the menu
         pref = self.db.get_settings(uid)[1]
         if pref != "ask":
             mode, height = self._resolve_pref(pref, meta)
             self._start_job(token, pend, mode, height, msg)
             return
 
+        # Ask user: Download to Telegram OR extract original Stream / Direct Link
+        rows = [
+            [
+                Button.inline("⬇️ Download", data=f"act:{token}:dl".encode()),
+                Button.inline("🔗 Stream Link", data=f"act:{token}:stream".encode()),
+            ],
+            [Button.inline(self.tr("btn_cancel"), data=f"x:{token}".encode())],
+        ]
+        await msg.edit(
+            f"🎬 <b>{html.escape(meta['title'][:150])}</b>\n"
+            f"👤 {html.escape(meta['uploader'][:60])} · ⏱ {fmt_dur(dur)}\n\n"
+            "Kya karna hai? Neeche se choose karo:",
+            buttons=rows,
+        )
+
+    async def _prepare_file_pending(self, event, msg, uid: int, orig_url: str, fmeta: direct_dl.FileMeta, referer: str | None) -> None:
+        if fmeta.size and fmeta.size > self.max_bytes:
+            await msg.edit(self.tr("too_big", max_mb=self.cfg.max_file_mb))
+            return
+        meta = {
+            "kind": "file",
+            "title": fmeta.filename,
+            "filename": fmeta.filename,
+            "size": fmeta.size,
+            "content_type": fmeta.content_type,
+            "url": orig_url,
+            "direct_url": fmeta.url,
+            "key": f"file:{fmeta.url}",
+        }
+        self._purge_pending()
+        token = uuid.uuid4().hex[:8]
+        pend = Pending(uid, event.chat_id, event.message.id, fmeta.url, meta, referer)
+        self.pending[token] = pend
+
+        size_str = fmt_size(fmeta.size) if fmeta.size else "unknown"
+        rows = [
+            [
+                Button.inline("📄 Upload Document", data=f"doc:{token}".encode()),
+                Button.inline("🔗 Direct Link", data=f"act:{token}:stream".encode()),
+            ],
+            [Button.inline(self.tr("btn_cancel"), data=f"x:{token}".encode())],
+        ]
+        await msg.edit(
+            f"📄 <b>{html.escape(fmeta.filename[:150])}</b>\n"
+            f"📦 Size: <b>{size_str}</b> · <code>{html.escape(fmeta.content_type)}</code>\n\n"
+            "Document upload karna hai ya direct link chahiye?",
+            buttons=rows,
+        )
+
+    async def _show_quality_menu(self, target, token: str, pend: Pending) -> None:
+        meta = pend.meta
         rows, row = [], []
         for o in meta["options"]:
             label = o["label"] + (f" · {fmt_size(o['size'])}" if o["size"] else "")
@@ -501,18 +575,90 @@ class VideoBot:
                 row = []
         if row:
             rows.append(row)
-        rows.append([Button.inline(self.tr("btn_audio"), data=f"a:{token}".encode())])
+        rows.append([
+            Button.inline(self.tr("btn_audio"), data=f"a:{token}".encode()),
+            Button.inline("🔗 Stream Link", data=f"act:{token}:stream".encode()),
+        ])
         rows.append([Button.inline(self.tr("btn_cancel"), data=f"x:{token}".encode())])
-
-        await msg.edit(
+        await target.edit(
             self.tr(
                 "choose",
                 title=html.escape(meta["title"][:150]),
                 uploader=html.escape(meta["uploader"][:60]),
-                dur=fmt_dur(dur),
+                dur=fmt_dur(meta.get("duration") or 0),
             ),
             buttons=rows,
         )
+
+    async def _show_stream_links(self, target, token: str, pend: Pending) -> None:
+        meta = pend.meta
+        if meta.get("kind") == "file":
+            durl = meta["direct_url"]
+            exp = dl.url_expiry_label(durl)
+            exp_line = f"\n⏳ Expires: <b>{exp}</b>" if exp else ""
+            size_str = fmt_size(meta["size"]) if meta.get("size") else "unknown"
+            rows = []
+            if len(durl) <= 1024:
+                rows.append([Button.url("🌐 Open / Download in Browser", durl)])
+            rows.append([
+                Button.inline("📄 Upload Document", data=f"doc:{token}".encode()),
+                Button.inline(self.tr("btn_cancel"), data=f"x:{token}".encode()),
+            ])
+            await target.edit(
+                f"🔗 <b>Direct File Link</b>\n"
+                f"📄 <b>{html.escape(meta['filename'][:150])}</b> ({size_str}){exp_line}\n\n"
+                f'👉 <a href="{html.escape(durl, quote=True)}">Direct Download Link</a>',
+                buttons=rows,
+                link_preview=False,
+            )
+            return
+
+        streams: list[dict] = meta.get("streams") or []
+        if not streams:
+            rows = [
+                [Button.inline("⬇️ Download Instead", data=f"act:{token}:dl".encode())],
+                [Button.inline(self.tr("btn_cancel"), data=f"x:{token}".encode())],
+            ]
+            await target.edit(
+                "⚠️ Is video ke liye direct browser stream link extract nahi ho paaya. Neeche se Telegram par download kar sakte ho:",
+                buttons=rows,
+            )
+            return
+
+        kind_icons = {"playable": "▶️", "hls": "📡", "video": "🎞️", "audio": "🎵"}
+        lines = [
+            f"🔗 <b>Original Stream / Download Links</b>",
+            f"🎬 <b>{html.escape(meta['title'][:120])}</b> · ⏱ {fmt_dur(meta.get('duration') or 0)}",
+            "",
+        ]
+        best_browser_url = None
+        for s in streams[:6]:
+            icon = kind_icons.get(s["kind"], "🔗")
+            bits = [s["label"]]
+            if s.get("ext"):
+                bits.append(s["ext"].upper())
+            if s.get("size"):
+                bits.append(fmt_size(s["size"]))
+            if s.get("expiry"):
+                bits.append(f"⏳ {s['expiry']}")
+            desc = " · ".join(bits)
+            u = s["url"]
+            if best_browser_url is None and s["kind"] in ("playable", "hls"):
+                best_browser_url = u
+            lines.append(f'{icon} <a href="{html.escape(u, quote=True)}">{html.escape(desc)}</a>')
+
+        if best_browser_url is None:
+            best_browser_url = streams[0]["url"]
+
+        lines.append("\n💡 <i>Browser mein open karke seedha play ya download kar sakte ho. Ye original temporary links hain aur kuch ghanton baad expire ho jaate hain.</i>")
+        rows = []
+        if best_browser_url and len(best_browser_url) <= 1024:
+            rows.append([Button.url("▶️ Play / Open in Browser", best_browser_url)])
+        rows.append([
+            Button.inline("⬇️ Download to Telegram", data=f"act:{token}:dl".encode()),
+            Button.inline(self.tr("btn_cancel"), data=f"x:{token}".encode()),
+        ])
+        await target.edit("\n".join(lines)[:3900], buttons=rows, link_preview=False)
 
     @staticmethod
     def _resolve_pref(pref: str, meta: dict) -> tuple[str, int | None]:
@@ -535,6 +681,12 @@ class VideoBot:
         job = Job(pend.user_id, threading.Event())
         self.jobs[token] = job
         job.task = asyncio.create_task(self.run_job(token, pend, mode, height, msg, job.cancel))
+
+    def _start_file_job(self, token: str, pend: Pending, msg) -> None:
+        self.pending.pop(token, None)
+        job = Job(pend.user_id, threading.Event())
+        self.jobs[token] = job
+        job.task = asyncio.create_task(self.run_file_job(token, pend, msg, job.cancel))
 
     async def _xh_fallback(self, url: str):
         """Resolve xHamster streams (HLS m3u8 or direct MP4s) and build download metadata."""
@@ -622,7 +774,7 @@ class VideoBot:
                 await event.edit(self.tr("cancelled"))
             return
 
-        if kind not in ("v", "a"):
+        if kind not in ("v", "a", "act", "doc"):
             return
         pend = self.pending.get(token)
         if not pend:
@@ -631,8 +783,24 @@ class VideoBot:
         if pend.user_id != uid:
             await event.answer(self.tr("not_yours"), alert=True)
             return
-        del self.pending[token]
 
+        if kind == "act":
+            sub = parts[2] if len(parts) > 2 else ""
+            await event.answer()
+            if sub == "dl":
+                await self._show_quality_menu(event, token, pend)
+            elif sub == "stream":
+                await self._show_stream_links(event, token, pend)
+            return
+
+        if kind == "doc":
+            del self.pending[token]
+            await event.answer()
+            msg = await event.get_message()
+            self._start_file_job(token, pend, msg)
+            return
+
+        del self.pending[token]
         mode = "audio" if kind == "a" else "video"
         height = None
         if kind == "v" and len(parts) > 2 and parts[2].isdigit():
@@ -825,6 +993,83 @@ class VideoBot:
             await self._safe_edit(msg, self.tr("too_big", max_mb=cfg.max_file_mb))
         except Exception as e:
             log.exception("job %s failed", token)
+            await self._safe_edit(msg, self.tr("dl_failed", err=html.escape(dl.clean_error(e))))
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+            self.jobs.pop(token, None)
+
+    async def run_file_job(self, token: str, pend: Pending, msg, cancel) -> None:
+        cfg = self.cfg
+        loop = asyncio.get_running_loop()
+        cancel_btn = [[Button.inline(self.tr("btn_cancel"), data=f"x:{token}".encode())]]
+        editor = ProgressEditor(msg, loop, cancel_btn)
+        workdir = cfg.download_dir / token
+        key = f"{pend.meta['key']}:doc"
+
+        try:
+            cached = self.db.cache_get(key)
+            if cached:
+                try:
+                    await self.client.send_file(
+                        pend.chat_id, cached, caption=self._caption(pend),
+                        force_document=True, reply_to=pend.reply_to,
+                    )
+                    self.db.add_usage(pend.user_id)
+                    await msg.delete()
+                    return
+                except Exception as e:
+                    log.info("stale file cache entry %s (%s) — re-downloading", key, e)
+                    self.db.cache_delete(key)
+
+            if self.sem.locked():
+                await editor.force(self.tr("queued"))
+            else:
+                await editor.force(self.tr("downloading", bar=bar(0), pct=0, speed="–", eta="–"))
+
+            def on_progress(kind: str, pct: float, speed, eta) -> None:
+                editor.push(self.tr(
+                    "downloading", bar=bar(pct), pct=int(pct),
+                    speed=(fmt_size(speed) + "/s") if speed else "–", eta=fmt_dur(eta),
+                ))
+
+            async with self.sem:
+                workdir.mkdir(parents=True, exist_ok=True)
+                res = await asyncio.to_thread(
+                    direct_dl.download_file, pend.url, pend.meta["filename"],
+                    workdir, cfg, cancel, on_progress, pend.referer,
+                )
+
+            if res.size > self.max_bytes:
+                raise dl.TooBig()
+
+            await editor.force(self.tr("uploading", bar=bar(0), pct=0))
+
+            def up_cb(sent: int, total: int) -> None:
+                pct = sent / total * 100 if total else 0
+                editor.push(self.tr("uploading", bar=bar(pct), pct=int(pct)))
+
+            sent = await self.client.send_file(
+                pend.chat_id, str(res.path),
+                caption=self._caption(pend),
+                force_document=True,
+                reply_to=pend.reply_to,
+                progress_callback=up_cb,
+            )
+
+            try:
+                self.db.cache_put(key, tl_utils.pack_bot_file_id(sent.media))
+            except Exception as e:
+                log.debug("file cache store failed: %s", e)
+
+            self.db.add_usage(pend.user_id)
+            await msg.delete()
+
+        except (asyncio.CancelledError, dl.Cancelled):
+            await self._safe_edit(msg, self.tr("cancelled"))
+        except dl.TooBig:
+            await self._safe_edit(msg, self.tr("too_big", max_mb=cfg.max_file_mb))
+        except Exception as e:
+            log.exception("file job %s failed", token)
             await self._safe_edit(msg, self.tr("dl_failed", err=html.escape(dl.clean_error(e))))
         finally:
             shutil.rmtree(workdir, ignore_errors=True)

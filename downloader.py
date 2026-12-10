@@ -268,6 +268,139 @@ async def page_probe(url: str, referer: str | None = None, proxy: str | None = N
     return "\n".join(lines)[:3500]
 
 
+
+
+def url_expiry_label(url: str) -> str | None:
+    """Detect expiry timestamp in signed CDN URLs (YouTube expire=, Instagram oe=, etc.)."""
+    import time
+    from urllib.parse import parse_qs, urlsplit
+
+    qs = parse_qs(urlsplit(url).query)
+    now = int(time.time())
+    ts: int | None = None
+    for key in ("expire", "exp", "expires", "e"):
+        vals = qs.get(key)
+        if vals and vals[0].isdigit():
+            v = int(vals[0])
+            if now < v < now + 86400 * 30:
+                ts = v
+                break
+    if ts is None and qs.get("oe"):  # Instagram/Facebook hex expiry
+        try:
+            v = int(qs["oe"][0], 16)
+            if now < v < now + 86400 * 30:
+                ts = v
+        except ValueError:
+            pass
+    if ts is None:
+        return None
+    rem = max(0, ts - now)
+    hrs, rem = divmod(rem, 3600)
+    mins = rem // 60
+    if hrs >= 24:
+        return f"~{hrs // 24}d {hrs % 24}h"
+    if hrs:
+        return f"~{hrs}h {mins}m"
+    return f"~{max(1, mins)}m"
+
+
+def extract_stream_links(info: dict, urls: dict | None = None) -> list[dict]:
+    """Extract original expiry-based direct stream/download URLs from yt-dlp info.
+
+    Returns list of dicts: {label, kind, url, ext, size, expiry}
+      kind: "playable" (video+audio), "hls", "video", "audio"
+    """
+    out: list[dict] = []
+    seen_urls: set[str] = set()
+
+    def _add(label: str, kind: str, u: str, ext: str = "", size: int | None = None) -> None:
+        if not u or not u.startswith("http") or u in seen_urls:
+            return
+        seen_urls.add(u)
+        out.append({
+            "label": label,
+            "kind": kind,
+            "url": u,
+            "ext": ext,
+            "size": size,
+            "expiry": url_expiry_label(u),
+        })
+
+    # If custom quality URL map exists (e.g. xHamster direct MP4/HLS fallback)
+    if urls:
+        for h in sorted([k for k in urls if isinstance(k, int)], reverse=True):
+            u = urls[h]
+            is_hls = ".m3u8" in u.lower()
+            _add(_tag(h), "hls" if is_hls else "playable", u, "m3u8" if is_hls else "mp4")
+
+    fmts = [f for f in (info.get("formats") or []) if str(f.get("url", "")).startswith("http")]
+
+    # 1) Combined video+audio formats (directly playable & downloadable in browser)
+    combined = [f for f in fmts if _has_v(f) and _has_a(f)]
+    by_h: dict[int, dict] = {}
+    for f in combined:
+        h = int(f.get("height") or 0)
+        proto = (f.get("protocol") or "").lower()
+        is_direct = proto in ("https", "http", "") and ".m3u8" not in (f.get("url") or "").lower()
+        rank = (1 if is_direct else 0, 1 if f.get("ext") == "mp4" else 0, f.get("tbr") or 0)
+        cur = by_h.get(h)
+        if cur is None:
+            by_h[h] = f
+        else:
+            c_proto = (cur.get("protocol") or "").lower()
+            c_direct = c_proto in ("https", "http", "") and ".m3u8" not in (cur.get("url") or "").lower()
+            c_rank = (1 if c_direct else 0, 1 if cur.get("ext") == "mp4" else 0, cur.get("tbr") or 0)
+            if rank > c_rank:
+                by_h[h] = f
+
+    best_combined_h = 0
+    for h in sorted(by_h, reverse=True)[:4]:
+        f = by_h[h]
+        best_combined_h = max(best_combined_h, h)
+        u = f["url"]
+        is_hls = "m3u8" in (f.get("protocol") or "").lower() or ".m3u8" in u.lower()
+        lbl = _tag(h) if h else (f.get("format_note") or "Best")
+        _add(lbl, "hls" if is_hls else "playable", u, f.get("ext") or ("m3u8" if is_hls else "mp4"), _fsize(f))
+
+    # 2) Higher-res video-only stream (if better than combined)
+    vonly = [f for f in fmts if _has_v(f) and not _has_a(f) and (f.get("height") or 0) > best_combined_h]
+    if vonly:
+        best_v = max(
+            vonly,
+            key=lambda f: (
+                f.get("height") or 0,
+                1 if f.get("ext") == "mp4" else 0,
+                1 if "m3u8" not in (f.get("protocol") or "").lower() else 0,
+                f.get("tbr") or 0,
+            ),
+        )
+        h = int(best_v.get("height") or 0)
+        _add(f"{_tag(h)} (Video only)" if h else "Video only", "video", best_v["url"], best_v.get("ext") or "mp4", _fsize(best_v))
+
+    # 3) Best audio-only stream
+    aonly = [f for f in fmts if _has_a(f) and not _has_v(f)]
+    if aonly:
+        best_a = max(
+            aonly,
+            key=lambda f: (
+                1 if f.get("ext") in ("m4a", "mp3") else 0,
+                1 if "m3u8" not in (f.get("protocol") or "").lower() else 0,
+                f.get("abr") or f.get("tbr") or 0,
+            ),
+        )
+        abr = int(best_a.get("abr") or 0)
+        lbl = f"Audio ({abr}kbps)" if abr else "Audio"
+        _add(lbl, "audio", best_a["url"], best_a.get("ext") or "m4a", _fsize(best_a))
+
+    # 4) Fallback to top-level info["url"] if nothing in formats
+    if not out and str(info.get("url", "")).startswith("http"):
+        u = info["url"]
+        is_hls = ".m3u8" in u.lower()
+        _add("Direct", "hls" if is_hls else "playable", u, info.get("ext") or ("m3u8" if is_hls else "mp4"))
+
+    return out
+
+
 # ---------------------------------------------------------------- download
 def _format_selector(height: int | None) -> str:
     if height is None:
