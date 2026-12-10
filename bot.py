@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import os
 import re
 import shutil
 import threading
@@ -102,9 +103,27 @@ class VideoBot:
         me = await self.client.get_me()
         log.info("Started as @%s", me.username)
         await self.notify_admins(f"✅ Bot started (@{me.username})")
+        if os.getenv("PORT", "").isdigit():  # hosts that insist on an open HTTP port (health check)
+            asyncio.create_task(self._health_server(int(os.environ["PORT"])))
         if self.cfg.ytdlp_update_hours > 0:
             asyncio.create_task(self._auto_update_loop())
         await self.client.run_until_disconnected()
+
+    async def _health_server(self, port: int) -> None:
+        async def handle(reader, writer):
+            try:
+                await asyncio.wait_for(reader.read(1024), timeout=5)
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                await writer.drain()
+            except Exception:
+                pass
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(handle, "0.0.0.0", port)
+        log.info("Health endpoint listening on :%s", port)
+        async with server:
+            await server.serve_forever()
 
     async def _auto_update_loop(self) -> None:
         while True:
