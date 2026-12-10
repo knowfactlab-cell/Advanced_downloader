@@ -6,6 +6,7 @@ import logging
 import re
 import shutil
 import subprocess
+import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,8 +45,37 @@ def clean_error(e: Exception) -> str:
     return _ANSI.sub("", str(e)).replace("ERROR: ", "").strip()[:300]
 
 
-def _base_opts(cfg: Config, referer: str | None = None) -> dict:
-    opts = {
+_YT_RE = re.compile(r"https?://(?:[^/]*\.)?(?:youtube\.com|youtu\.be|music\.youtube\.com)/", re.I)
+
+
+def _is_youtube(url: str) -> bool:
+    return bool(_YT_RE.match(url or ""))
+
+
+def _ensure_js_runtimes() -> dict:
+    """Make sure Deno/Node are discoverable by yt-dlp for YouTube EJS challenge solving."""
+    deno_bin = Path.home() / ".deno" / "bin"
+    if deno_bin.is_dir() and str(deno_bin) not in os.environ.get("PATH", ""):
+        os.environ["PATH"] = f"{deno_bin}:{os.environ.get('PATH', '')}"
+    runtimes: dict[str, dict] = {}
+    deno = shutil.which("deno")
+    if deno:
+        runtimes["deno"] = {"path": deno}
+    node = shutil.which("node")
+    if node:
+        runtimes["node"] = {"path": node}
+    return runtimes
+
+
+def _base_opts(
+    cfg: Config,
+    referer: str | None = None,
+    url: str = "",
+    yt_clients: list[str] | None = None,
+    use_cookies: bool = True,
+) -> dict:
+    is_yt = _is_youtube(url)
+    opts: dict = {
         "quiet": True,
         "noprogress": True,
         "no_warnings": True,
@@ -53,20 +83,30 @@ def _base_opts(cfg: Config, referer: str | None = None) -> dict:
         "playlist_items": "1",
         "retries": 3,
         "socket_timeout": 30,
+        "remote_components": ["ejs:github"],
     }
-    cookies = cfg.active_cookies_file
+    runtimes = _ensure_js_runtimes()
+    if runtimes:
+        opts["js_runtimes"] = runtimes
+
+    cookies = cfg.active_cookies_file if use_cookies else None
     if cookies:
         opts["cookiefile"] = cookies
     if cfg.active_proxy:
         opts["proxy"] = cfg.active_proxy
-    # Browser-like TLS fingerprint: gets past Cloudflare-style bot checks (needs curl_cffi)
-    try:
-        import curl_cffi  # noqa: F401
-        from yt_dlp.networking.impersonate import ImpersonateTarget
 
-        opts["impersonate"] = ImpersonateTarget.from_str("chrome")
-    except Exception:
-        pass
+    if is_yt and yt_clients:
+        opts["extractor_args"] = {"youtube": {"player_client": yt_clients}}
+
+    # Browser-like TLS fingerprint: gets past Cloudflare-style bot checks (skip on YouTube)
+    if not is_yt:
+        try:
+            import curl_cffi  # noqa: F401
+            from yt_dlp.networking.impersonate import ImpersonateTarget
+
+            opts["impersonate"] = ImpersonateTarget.from_str("chrome")
+        except Exception:
+            pass
     if referer:
         from urllib.parse import urlsplit
         p = urlsplit(referer)
@@ -74,10 +114,32 @@ def _base_opts(cfg: Config, referer: str | None = None) -> dict:
     return opts
 
 
+_YT_FALLBACK_ATTEMPTS: list[tuple[list[str] | None, bool]] = [
+    (None, True),                                  # default yt-dlp + cookies + EJS
+    (["tv", "web_safari", "mweb"], True),          # clients that work well with cookies
+    (["android_vr", "tv", "web_embedded"], False), # cookieless fallback (bypasses PO-token drops)
+]
+
+
 # ---------------------------------------------------------------- metadata
 def fetch_info(url: str, cfg: Config, referer: str | None = None) -> dict:
-    with yt_dlp.YoutubeDL({**_base_opts(cfg, referer), "skip_download": True}) as ydl:
-        info = ydl.extract_info(url, download=False)
+    attempts = _YT_FALLBACK_ATTEMPTS if _is_youtube(url) else [(None, True)]
+    last_err: Exception | None = None
+    info = None
+    for yt_clients, use_cookies in attempts:
+        try:
+            opts = {**_base_opts(cfg, referer, url=url, yt_clients=yt_clients, use_cookies=use_cookies), "skip_download": True}
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            break
+        except Exception as e:
+            last_err = e
+            msg = str(e).lower()
+            if not _is_youtube(url) or ("requested format is not available" not in msg and "sign in to confirm" not in msg):
+                raise
+            log.info("YouTube fetch attempt (clients=%s, cookies=%s) failed: %s", yt_clients, use_cookies, clean_error(e))
+    if info is None and last_err is not None:
+        raise last_err
     if info and info.get("_type") == "playlist":
         entries = [e for e in (info.get("entries") or []) if e]
         if not entries:
@@ -143,7 +205,8 @@ def debug_report(url: str, cfg: Config, referer: str | None = None) -> str:
     """Run yt-dlp verbosely (no download) and return the tail of its log."""
     import sys
 
-    cmd = [sys.executable, "-m", "yt_dlp", "-v", "--skip-download", "--no-playlist", "--playlist-items", "1"]
+    _ensure_js_runtimes()
+    cmd = [sys.executable, "-m", "yt_dlp", "-v", "--skip-download", "--no-playlist", "--playlist-items", "1", "--remote-components", "ejs:github"]
     try:
         import curl_cffi  # noqa: F401
         cmd += ["--impersonate", "chrome"]
@@ -277,46 +340,57 @@ def download(
         if d.get("status") == "started":
             on_progress("pp", 100, None, None)
 
-    opts = {
-        **_base_opts(cfg, referer),
-        "outtmpl": str(workdir / "%(id).60s.%(ext)s"),
-        "restrictfilenames": True,
-        "progress_hooks": [hook],
-        "postprocessor_hooks": [pp_hook],
-        "writethumbnail": True,
-        "concurrent_fragment_downloads": 4,
-        "max_filesize": cfg.max_file_mb * 1024 * 1024,
-    }
-    pps = [{"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"}]
+    attempts = _YT_FALLBACK_ATTEMPTS if _is_youtube(url) else [(None, True)]
+    info = None
+    last_err: Exception | None = None
+    for yt_clients, use_cookies in attempts:
+        opts = {
+            **_base_opts(cfg, referer, url=url, yt_clients=yt_clients, use_cookies=use_cookies),
+            "outtmpl": str(workdir / "%(id).60s.%(ext)s"),
+            "restrictfilenames": True,
+            "progress_hooks": [hook],
+            "postprocessor_hooks": [pp_hook],
+            "writethumbnail": True,
+            "concurrent_fragment_downloads": 4,
+            "max_filesize": cfg.max_file_mb * 1024 * 1024,
+        }
+        pps = [{"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"}]
 
-    if mode == "audio":
-        opts["format"] = "bestaudio/best"
-        pps += [
-            {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"},
-            {"key": "FFmpegMetadata"},
-        ]
-    else:
-        # prefer H.264/AAC in MP4 so Telegram's built-in player works everywhere
-        opts["format"] = _format_selector(height)
-        opts["format_sort"] = ["res", "vcodec:h264", "acodec:aac", "ext:mp4:m4a"]
-        opts["merge_output_format"] = "mp4"
-        pps += [{"key": "FFmpegVideoRemuxer", "preferedformat": "mp4"}]
-    opts["postprocessors"] = pps
+        if mode == "audio":
+            opts["format"] = "bestaudio/best"
+            pps += [
+                {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"},
+                {"key": "FFmpegMetadata"},
+            ]
+        else:
+            # prefer H.264/AAC in MP4 so Telegram's built-in player works everywhere
+            opts["format"] = _format_selector(height)
+            opts["format_sort"] = ["res", "vcodec:h264", "acodec:aac", "ext:mp4:m4a"]
+            opts["merge_output_format"] = "mp4"
+            pps += [{"key": "FFmpegVideoRemuxer", "preferedformat": "mp4"}]
+        opts["postprocessors"] = pps
 
-    # many parallel connections = much faster on throttled sites (YouTube etc.)
-    if shutil.which("aria2c"):
-        opts["external_downloader"] = {"dash": "native", "m3u8": "native", "default": "aria2c"}
-        opts["external_downloader_args"] = {"aria2c": ["-x16", "-s16", "-k1M", "--file-allocation=none"]}
+        # many parallel connections = much faster on throttled sites (YouTube etc.)
+        if shutil.which("aria2c"):
+            opts["external_downloader"] = {"dash": "native", "m3u8": "native", "default": "aria2c"}
+            opts["external_downloader_args"] = {"aria2c": ["-x16", "-s16", "-k1M", "--file-allocation=none"]}
 
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-    except Cancelled:
-        raise
-    except Exception as e:
-        if cancel.is_set():
-            raise Cancelled() from e
-        raise
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+            break
+        except Cancelled:
+            raise
+        except Exception as e:
+            if cancel.is_set():
+                raise Cancelled() from e
+            last_err = e
+            msg = str(e).lower()
+            if not _is_youtube(url) or ("requested format is not available" not in msg and "sign in to confirm" not in msg):
+                raise
+            log.info("YouTube download attempt (clients=%s, cookies=%s) failed: %s", yt_clients, use_cookies, clean_error(e))
+    if info is None and last_err is not None:
+        raise last_err
 
     if info and info.get("_type") == "playlist":
         info = next(iter([e for e in (info.get("entries") or []) if e]), {})
