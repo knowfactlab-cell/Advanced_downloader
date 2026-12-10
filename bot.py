@@ -78,6 +78,7 @@ class VideoBot:
             "/setpic": self.cmd_setpic,
             "/setbanner": self.cmd_setbanner,
             "/setcookies": self.cmd_setcookies,
+            "/setproxy": self.cmd_setproxy,
         }
         self.client.add_event_handler(self.on_message, events.NewMessage(incoming=True))
         self.client.add_event_handler(self.on_callback, events.CallbackQuery())
@@ -322,6 +323,33 @@ class VideoBot:
             note = f"\n⚠️ Note: <code>COOKIES_FILE</code> env var (<code>{html.escape(self.cfg.cookies_file)}</code>) pehle priority par hai."
         await event.reply(f"✅ <b>{len(lines)}</b> cookies saved! Turant active ho gayi hain (restart ki zaroorat nahi).{note}")
 
+    async def cmd_setproxy(self, event, arg: str) -> None:
+        if not self.is_admin(event.sender_id):
+            return
+        val = arg.strip()
+        dst = self.cfg.default_proxy_path
+        if not val:
+            active = self.cfg.active_proxy
+            status = f"✅ Active proxy: <code>{html.escape(active)}</code>" if active else "❌ Koi proxy set nahi hai."
+            await event.reply(
+                f"{status}\n\n"
+                "Geo-blocked sites (jaise xHamster US-state block) ke liye proxy set karo:\n"
+                "<code>/setproxy http://user:pass@host:port</code> ya <code>/setproxy socks5://host:port</code>\n"
+                "Hatane ke liye: <code>/setproxy clear</code>"
+            )
+            return
+        if val.lower() == "clear":
+            if dst.is_file():
+                dst.unlink()
+            await event.reply("🗑️ Saved proxy removed.")
+            return
+        if not re.match(r"^(?:https?|socks5h?|socks4)://\S+$", val, re.I):
+            await event.reply("❌ Valid proxy URL bhejo (e.g. <code>http://host:port</code> ya <code>socks5://host:port</code>).")
+            return
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(val, encoding="utf-8")
+        await event.reply("✅ Proxy saved! Turant active ho gaya hai (restart ki zaroorat nahi).")
+
     async def cmd_help(self, event, arg: str) -> None:
         text, rows = ui.help_screen(self.tr, self.cfg.max_file_mb)
         await event.reply(text, buttons=rows)
@@ -378,7 +406,7 @@ class VideoBot:
             return
         msg = await event.reply("🔬 Fetching page…")
         try:
-            out = await dl.page_probe(m.group(0))
+            out = await dl.page_probe(m.group(0), proxy=self.cfg.active_proxy)
         except Exception as e:
             out = f"probe failed: {dl.clean_error(e)}"
         await msg.edit(f"<pre>{html.escape(out)}</pre>")
@@ -511,7 +539,8 @@ class VideoBot:
     async def _xh_fallback(self, url: str):
         """Resolve xHamster streams (HLS m3u8 or direct MP4s) and build download metadata."""
         cookies = self.cfg.active_cookies_file
-        res = await xh.resolve(url, cookies_file=cookies)
+        proxy = self.cfg.active_proxy
+        res = await xh.resolve(url, cookies_file=cookies, proxy=proxy)
         ref = res.get("referer") or xh.canonical_url(url)
         m3u8 = res.get("m3u8")
         mp4s: dict[int, str] = res.get("mp4s") or {}
@@ -520,7 +549,7 @@ class VideoBot:
         if m3u8:
             try:
                 if "_TPL_" in m3u8:  # quality placeholder → probe the real ones
-                    hmap = await xh.probe_template(m3u8, ref, cookies_file=cookies)
+                    hmap = await xh.probe_template(m3u8, ref, cookies_file=cookies, proxy=proxy)
                     if not hmap:
                         raise RuntimeError("no playable quality found")
                     best = max(hmap)

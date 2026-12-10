@@ -57,6 +57,8 @@ def _base_opts(cfg: Config, referer: str | None = None) -> dict:
     cookies = cfg.active_cookies_file
     if cookies:
         opts["cookiefile"] = cookies
+    if cfg.active_proxy:
+        opts["proxy"] = cfg.active_proxy
     # Browser-like TLS fingerprint: gets past Cloudflare-style bot checks (needs curl_cffi)
     try:
         import curl_cffi  # noqa: F401
@@ -150,6 +152,8 @@ def debug_report(url: str, cfg: Config, referer: str | None = None) -> str:
     cookies = cfg.active_cookies_file
     if cookies:
         cmd += ["--cookies", cookies]
+    if cfg.active_proxy:
+        cmd += ["--proxy", cfg.active_proxy]
     if referer:
         cmd += ["--referer", referer]
     cmd.append(url)
@@ -161,7 +165,7 @@ def debug_report(url: str, cfg: Config, referer: str | None = None) -> str:
     return _ANSI.sub("", out)[-3000:]
 
 
-async def page_probe(url: str, referer: str | None = None) -> str:
+async def page_probe(url: str, referer: str | None = None, proxy: str | None = None) -> str:
     """Fetch the page like a Chrome browser and describe what came back (for /probe)."""
     from urllib.parse import urlsplit, urlunsplit
 
@@ -174,7 +178,8 @@ async def page_probe(url: str, referer: str | None = None) -> str:
 
     marks = ("just a moment", "cf-chl", "captcha", "m3u8", "window.initials", "age", "country", "login")
     lines: list[str] = []
-    async with AsyncSession(impersonate="chrome", timeout=25, allow_redirects=True) as s:
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+    async with AsyncSession(impersonate="chrome", timeout=25, allow_redirects=True, proxies=proxies) as s:
         try:
             c = await s.get("https://ipinfo.io/country", timeout=10)
             lines.append(f"server country: {c.text.strip()[:5]}")

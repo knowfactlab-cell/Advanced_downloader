@@ -34,6 +34,7 @@ class Config:
     max_duration_min: int
     lang: str
     cookies_file: str | None
+    proxy: str | None
     ytdlp_update_hours: int
     data_dir: Path
     download_dir: Path
@@ -51,12 +52,24 @@ class Config:
         return self.data_dir / "cookies.txt"
 
     @property
+    def default_proxy_path(self) -> Path:
+        return self.data_dir / "proxy.txt"
+
+    @property
     def active_cookies_file(self) -> str | None:
         if self.cookies_file and Path(self.cookies_file).is_file():
             return self.cookies_file
         if self.default_cookies_path.is_file():
             return str(self.default_cookies_path)
         return None
+
+    @property
+    def active_proxy(self) -> str | None:
+        if self.default_proxy_path.is_file():
+            p = self.default_proxy_path.read_text(encoding="utf-8").strip()
+            if p:
+                return p
+        return self.proxy
 
 
 def _ensure_dir(path: Path, name: str) -> Path:
@@ -96,6 +109,7 @@ def load_config() -> Config:
         max_duration_min=_int("MAX_DURATION_MIN", 0),
         lang=os.getenv("BOT_LANG", "hi").strip().lower() or "hi",
         cookies_file=os.getenv("COOKIES_FILE", "").strip() or None,
+        proxy=os.getenv("PROXY", "").strip() or None,
         ytdlp_update_hours=_int("YTDLP_UPDATE_HOURS", 24),
         data_dir=data_dir,
         download_dir=download_dir,
