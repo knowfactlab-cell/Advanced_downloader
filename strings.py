@@ -3,22 +3,96 @@ Messages use HTML parse mode; dynamic values must be html-escaped by the caller.
 
 STRINGS = {
     "hi": {
-        "start": (
-            "👋 <b>Namaste!</b>\n\nMujhe koi bhi video ka link bhejo (YouTube, Instagram, TikTok, "
-            "Twitter/X, Facebook, Reddit aur 1000+ sites), main download karke yahin bhej dunga.\n\n"
-            "Group mein use karne ke liye: <code>/dl link</code>\n/help — poori jaankari"
+        # ---- menu / screens
+        "welcome": (
+            "👋 <b>Namaste, {name}!</b>\n\n"
+            "🎬 <b>Advanced Video Downloader</b>\n"
+            "Kisi bhi link se video ya MP3 download karo — seedha Telegram par.\n\n"
+            "✨ <b>Khaas baatein</b>\n"
+            "• 1000+ sites (YouTube, Instagram, TikTok, X, Facebook…)\n"
+            "• HD / 2K / 4K quality ka option\n"
+            "• 🎵 MP3 audio\n"
+            "• 2 GB tak ki files\n"
+            "• Live progress aur cancel button\n\n"
+            "📎 <b>Bas link bhejo</b> — baaki main sambhal lunga 👇"
+        ),
+        "how": (
+            "📥 <b>Download kaise karein</b>\n\n"
+            "1️⃣ Video ka link yahan bhejo\n"
+            "     <i>(groups mein: <code>/dl link</code>)</i>\n"
+            "2️⃣ Quality chuno ya 🎵 MP3\n"
+            "3️⃣ Progress dekho — file ready hote hi mil jaayegi\n\n"
+            "💡 <b>Tips</b>\n"
+            "• ⚙️ Settings mein <i>Download mode</i> set karo, to har baar quality poochni nahi padegi\n"
+            "• Site Referer maange to: <code>link ref=https://site.com/page</code>\n"
+            "• Seedha <code>.m3u8</code> / <code>.mpd</code> stream link bhi chalta hai\n"
+            "• Max file size: <b>{max_mb} MB</b>"
         ),
         "help": (
-            "<b>Kaise use karein</b>\n"
-            "1️⃣ Video ka link bhejo\n"
-            "2️⃣ Quality ya 🎵 MP3 chuno\n"
-            "3️⃣ Bot video bhej dega\n\n"
+            "❓ <b>Help</b>\n\n"
             "<b>Commands</b>\n"
-            "/dl &lt;link&gt; — link download karo (groups mein)\n"
-            "Site Referer maange to: <code>link ref=https://site.com/page</code>\n"
-            "/help — ye message\n\n"
-            "ℹ️ Max file size: {max_mb} MB"
+            "/start — main menu\n"
+            "/settings — language aur download mode\n"
+            "/mystats — aapke downloads\n"
+            "/sites — supported sites\n"
+            "/dl &lt;link&gt; — link download karo (groups mein)\n\n"
+            "<b>Problem aaye to</b>\n"
+            "• Link seedha video page ka ho, search ya playlist ka nahi\n"
+            "• Private ya login-wali videos support nahi hain\n"
+            "• DRM-protected videos (Netflix, Prime waghera) download nahi ho sakti\n\n"
+            "ℹ️ Max file size: <b>{max_mb} MB</b>"
         ),
+        "sites": (
+            "🌐 <b>Supported sites</b>\n\n"
+            "▫️ YouTube (videos, Shorts)\n"
+            "▫️ Instagram (Reels, posts)\n"
+            "▫️ TikTok, Douyin\n"
+            "▫️ Facebook, X (Twitter)\n"
+            "▫️ Reddit, Vimeo, Dailymotion\n"
+            "▫️ Twitch clips, SoundCloud\n"
+            "▫️ RedNote (Xiaohongshu) aur <b>1000+</b> aur sites\n"
+            "▫️ Seedha <code>.m3u8</code> / <code>.mpd</code> stream links\n\n"
+            "⚠️ Kuch sites login/cookies maangti hain, aur DRM-protected content support nahi hai."
+        ),
+        "settings": (
+            "⚙️ <b>Settings</b>\n\n"
+            "🌐 Language: <b>{language}</b>\n"
+            "🎞 Download mode: <b>{mode}</b>\n\n"
+            "<i>«Har baar poocho» mein har link par quality menu aata hai. "
+            "Koi aur mode chunoge to bot seedha download shuru kar dega.</i>"
+        ),
+        "stats_user": (
+            "📊 <b>Aapke stats</b>\n\n"
+            "⬇️ Aaj ke downloads: <b>{today}</b>\n"
+            "📦 Kul downloads: <b>{total}</b>\n"
+            "🎯 Daily limit: <b>{limit}</b>"
+        ),
+        "unlimited": "unlimited",
+        "admin_title": "🛠 <b>Admin panel</b>\n\nNeeche se option chuno 👇",
+        "admin_debug": "🔬 <b>Debug</b>\n\nKisi link ka yt-dlp verbose log dekhne ke liye bhejo:\n<code>/debug https://link</code>",
+        "admin_probe": "🌐 <b>Probe</b>\n\nPage ka status/block check karne ke liye bhejo:\n<code>/probe https://link</code>",
+        "admin_only": "Sirf admin ke liye.",
+        "admin_updating": "🔄 yt-dlp update ho raha hai…",
+        "saved": "✅ Save ho gaya",
+        "pref_ask": "❓ Har baar poocho",
+        "pref_best": "🏆 Best quality",
+        "pref_mp3": "🎵 MP3",
+        # ---- buttons
+        "btn_how": "📥 Kaise download karein",
+        "btn_sites": "🌐 Supported sites",
+        "btn_settings": "⚙️ Settings",
+        "btn_stats": "📊 Mere stats",
+        "btn_help": "❓ Help",
+        "btn_admin": "🛠 Admin panel",
+        "btn_back": "⬅️ Wapas",
+        "btn_menu": "🏠 Menu",
+        "btn_a_stats": "📊 Bot stats",
+        "btn_a_update": "🔄 yt-dlp update",
+        "btn_a_debug": "🔬 Debug",
+        "btn_a_probe": "🌐 Probe",
+        "btn_audio": "🎵 MP3",
+        "btn_cancel": "✖️ Cancel",
+        # ---- download flow
         "not_allowed": "⛔ Aapko is bot ko use karne ki permission nahi hai.\nAapki ID: <code>{uid}</code>",
         "daily_limit": "⛔ Aaj ki limit ({n} downloads) khatam ho gayi. Kal phir try karo.",
         "no_link": "🔗 Mujhe koi valid link nahi mila. <code>https://...</code> wala link bhejo.",
@@ -27,8 +101,6 @@ STRINGS = {
         "live": "📡 Live streams support nahi hain. Stream khatam hone ke baad try karo.",
         "too_long": "⏱ Ye video bahut lamba hai (max {max_min} min).",
         "choose": "🎬 <b>{title}</b>\n👤 {uploader}\n⏱ {dur}\n\nQuality chuno 👇",
-        "btn_audio": "🎵 MP3",
-        "btn_cancel": "✖️ Cancel",
         "queued": "⏳ Queue mein hoon, thodi der ruko…",
         "downloading": "⬇️ <b>Download ho raha hai…</b>\n{bar} {pct}%\n⚡ {speed} • ⏳ {eta}",
         "processing": "⚙️ Process ho raha hai…",
@@ -40,22 +112,93 @@ STRINGS = {
         "not_yours": "Ye request aapki nahi hai.",
     },
     "en": {
-        "start": (
-            "👋 <b>Hello!</b>\n\nSend me any video link (YouTube, Instagram, TikTok, Twitter/X, "
-            "Facebook, Reddit and 1000+ sites) and I'll download it and send it here.\n\n"
-            "In groups use: <code>/dl link</code>\n/help — details"
+        "welcome": (
+            "👋 <b>Hello, {name}!</b>\n\n"
+            "🎬 <b>Advanced Video Downloader</b>\n"
+            "Download video or MP3 from any link — straight to Telegram.\n\n"
+            "✨ <b>Highlights</b>\n"
+            "• 1000+ sites (YouTube, Instagram, TikTok, X, Facebook…)\n"
+            "• HD / 2K / 4K quality options\n"
+            "• 🎵 MP3 audio\n"
+            "• Files up to 2 GB\n"
+            "• Live progress and a cancel button\n\n"
+            "📎 <b>Just send a link</b> — I'll handle the rest 👇"
+        ),
+        "how": (
+            "📥 <b>How to download</b>\n\n"
+            "1️⃣ Send the video link here\n"
+            "     <i>(in groups: <code>/dl link</code>)</i>\n"
+            "2️⃣ Pick a quality or 🎵 MP3\n"
+            "3️⃣ Watch the progress — the file arrives when it's ready\n\n"
+            "💡 <b>Tips</b>\n"
+            "• Set a <i>Download mode</i> in ⚙️ Settings to skip the quality menu\n"
+            "• If a site needs a Referer: <code>link ref=https://site.com/page</code>\n"
+            "• Direct <code>.m3u8</code> / <code>.mpd</code> stream links work too\n"
+            "• Max file size: <b>{max_mb} MB</b>"
         ),
         "help": (
-            "<b>How to use</b>\n"
-            "1️⃣ Send a video link\n"
-            "2️⃣ Pick a quality or 🎵 MP3\n"
-            "3️⃣ The bot sends the file\n\n"
+            "❓ <b>Help</b>\n\n"
             "<b>Commands</b>\n"
-            "/dl &lt;link&gt; — download a link (for groups)\n"
-            "If a site needs a Referer: <code>link ref=https://site.com/page</code>\n"
-            "/help — this message\n\n"
-            "ℹ️ Max file size: {max_mb} MB"
+            "/start — main menu\n"
+            "/settings — language and download mode\n"
+            "/mystats — your downloads\n"
+            "/sites — supported sites\n"
+            "/dl &lt;link&gt; — download a link (for groups)\n\n"
+            "<b>If something fails</b>\n"
+            "• Use a direct video page link, not a search or playlist\n"
+            "• Private or login-only videos aren't supported\n"
+            "• DRM-protected videos (Netflix, Prime, etc.) can't be downloaded\n\n"
+            "ℹ️ Max file size: <b>{max_mb} MB</b>"
         ),
+        "sites": (
+            "🌐 <b>Supported sites</b>\n\n"
+            "▫️ YouTube (videos, Shorts)\n"
+            "▫️ Instagram (Reels, posts)\n"
+            "▫️ TikTok, Douyin\n"
+            "▫️ Facebook, X (Twitter)\n"
+            "▫️ Reddit, Vimeo, Dailymotion\n"
+            "▫️ Twitch clips, SoundCloud\n"
+            "▫️ RedNote (Xiaohongshu) and <b>1000+</b> more\n"
+            "▫️ Direct <code>.m3u8</code> / <code>.mpd</code> stream links\n\n"
+            "⚠️ Some sites need login/cookies, and DRM-protected content isn't supported."
+        ),
+        "settings": (
+            "⚙️ <b>Settings</b>\n\n"
+            "🌐 Language: <b>{language}</b>\n"
+            "🎞 Download mode: <b>{mode}</b>\n\n"
+            "<i>With «Ask every time» you get a quality menu for each link. "
+            "Any other mode starts the download immediately.</i>"
+        ),
+        "stats_user": (
+            "📊 <b>Your stats</b>\n\n"
+            "⬇️ Downloads today: <b>{today}</b>\n"
+            "📦 Total downloads: <b>{total}</b>\n"
+            "🎯 Daily limit: <b>{limit}</b>"
+        ),
+        "unlimited": "unlimited",
+        "admin_title": "🛠 <b>Admin panel</b>\n\nPick an option 👇",
+        "admin_debug": "🔬 <b>Debug</b>\n\nTo see yt-dlp's verbose log for a link, send:\n<code>/debug https://link</code>",
+        "admin_probe": "🌐 <b>Probe</b>\n\nTo check a page's status/blocking, send:\n<code>/probe https://link</code>",
+        "admin_only": "Admins only.",
+        "admin_updating": "🔄 Updating yt-dlp…",
+        "saved": "✅ Saved",
+        "pref_ask": "❓ Ask every time",
+        "pref_best": "🏆 Best quality",
+        "pref_mp3": "🎵 MP3",
+        "btn_how": "📥 How to download",
+        "btn_sites": "🌐 Supported sites",
+        "btn_settings": "⚙️ Settings",
+        "btn_stats": "📊 My stats",
+        "btn_help": "❓ Help",
+        "btn_admin": "🛠 Admin panel",
+        "btn_back": "⬅️ Back",
+        "btn_menu": "🏠 Menu",
+        "btn_a_stats": "📊 Bot stats",
+        "btn_a_update": "🔄 Update yt-dlp",
+        "btn_a_debug": "🔬 Debug",
+        "btn_a_probe": "🌐 Probe",
+        "btn_audio": "🎵 MP3",
+        "btn_cancel": "✖️ Cancel",
         "not_allowed": "⛔ You're not allowed to use this bot.\nYour ID: <code>{uid}</code>",
         "daily_limit": "⛔ Daily limit reached ({n} downloads). Try again tomorrow.",
         "no_link": "🔗 I couldn't find a valid link. Send a <code>https://...</code> URL.",
@@ -64,8 +207,6 @@ STRINGS = {
         "live": "📡 Live streams aren't supported. Try again after it ends.",
         "too_long": "⏱ This video is too long (max {max_min} min).",
         "choose": "🎬 <b>{title}</b>\n👤 {uploader}\n⏱ {dur}\n\nPick a quality 👇",
-        "btn_audio": "🎵 MP3",
-        "btn_cancel": "✖️ Cancel",
         "queued": "⏳ Queued, please wait…",
         "downloading": "⬇️ <b>Downloading…</b>\n{bar} {pct}%\n⚡ {speed} • ⏳ {eta}",
         "processing": "⚙️ Processing…",
@@ -77,6 +218,8 @@ STRINGS = {
         "not_yours": "This request isn't yours.",
     },
 }
+
+LANG_NAMES = {"hi": "🇮🇳 Hinglish", "en": "🇬🇧 English"}
 
 
 def t(lang: str, key: str, **kw) -> str:

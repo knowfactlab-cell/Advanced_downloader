@@ -11,6 +11,9 @@
 Kisi bhi site (YouTube, Instagram, TikTok, X, Facebook, Reddit… 1000+ via yt-dlp) ka link bhejo, bot video ya MP3 Telegram par bhej deta hai.
 
 ## Features
+- **Professional menu** (`/start`): download guide, supported sites, settings, my stats, help, GitHub, aur admin panel
+- **Settings**: language (Hinglish/English) aur *Download mode* (har baar poocho / Best / 1080p / 720p / 480p / 360p / MP3). Mode set karne par bot bina quality menu ke seedha download karta hai
+- Telegram ka blue **Menu** button commands ke saath
 - Quality buttons (Best / 1080p / 720p / 480p / 360p) + 🎵 MP3, estimated size ke saath
 - **2 GB tak upload** (MTProto/Telethon use hota hai, 50 MB wali Bot API limit nahi)
 - Live progress bar (download + upload) aur ✖️ Cancel button
@@ -52,6 +55,7 @@ python main.py
 | `db.py` | SQLite (users, usage, cache) |
 | `config.py` / `.env` | settings |
 | `strings.py` | saare messages (nayi language yahin add karo) |
+| `ui.py` | menu screens aur buttons |
 | `updater.py` | yt-dlp auto-update |
 | `colab_deploy.ipynb` | Colab one-click deploy notebook |
 | `colab_background.ipynb` | Colab notebook: background run + environment form |

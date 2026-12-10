@@ -28,6 +28,11 @@ class DB:
                     key TEXT PRIMARY KEY, file_id TEXT, created INTEGER);
                 """
             )
+            for col in ("lang TEXT", "pref TEXT"):  # settings columns (added later → migrate)
+                try:
+                    self.conn.execute(f"ALTER TABLE users ADD COLUMN {col}")
+                except sqlite3.OperationalError:
+                    pass
 
     def touch_user(self, uid: int, name: str) -> None:
         with self.lock, self.conn:
@@ -36,6 +41,26 @@ class DB:
                 "ON CONFLICT(user_id) DO UPDATE SET name=excluded.name",
                 (uid, name, int(time.time())),
             )
+
+    def get_settings(self, uid: int) -> tuple[str | None, str]:
+        with self.lock:
+            row = self.conn.execute("SELECT lang, pref FROM users WHERE user_id=?", (uid,)).fetchone()
+        return (row[0], row[1] or "ask") if row else (None, "ask")
+
+    def set_setting(self, uid: int, field: str, value: str) -> None:
+        assert field in ("lang", "pref")
+        with self.lock, self.conn:
+            self.conn.execute(
+                f"INSERT INTO users(user_id, name, first_seen, {field}) VALUES(?,?,?,?) "
+                f"ON CONFLICT(user_id) DO UPDATE SET {field}=excluded.{field}",
+                (uid, "", int(time.time()), value),
+            )
+
+    def user_stats(self, uid: int) -> tuple[int, int]:
+        """(downloads today, downloads total)"""
+        with self.lock:
+            total = self.conn.execute("SELECT COALESCE(downloads,0) FROM users WHERE user_id=?", (uid,)).fetchone()
+        return self.usage_today(uid), (total[0] if total else 0)
 
     def usage_today(self, uid: int) -> int:
         with self.lock:

@@ -97,6 +97,10 @@ def _fsize(f: dict) -> int | None:
     return f.get("filesize") or f.get("filesize_approx")
 
 
+def top_height(info: dict) -> int:
+    return max([f["height"] for f in (info.get("formats") or []) if f.get("height") and _has_v(f)], default=0)
+
+
 def estimate_size(info: dict, height: int | None) -> int | None:
     fmts = info.get("formats") or []
     vids = [f for f in fmts if _has_v(f) and (height is None or (f.get("height") or 0) <= height)]

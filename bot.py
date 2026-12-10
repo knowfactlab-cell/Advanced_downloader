@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import html
 import logging
 import os
@@ -19,6 +20,7 @@ import downloader as dl
 import xh_fallback as xh
 from config import Config
 from db import DB
+import ui
 from strings import t
 from updater import restart, update_ytdlp
 from utils import ProgressEditor, bar, fmt_dur, fmt_size
@@ -57,9 +59,15 @@ class VideoBot:
         self.sem = asyncio.Semaphore(cfg.max_concurrent)
         self.pending: dict[str, Pending] = {}
         self.jobs: dict[str, Job] = {}
+        self._lang_var: contextvars.ContextVar[str] = contextvars.ContextVar("lang", default=cfg.lang)
         self.commands = {
             "/start": self.cmd_start,
+            "/menu": self.cmd_start,
             "/help": self.cmd_help,
+            "/settings": self.cmd_settings,
+            "/mystats": self.cmd_mystats,
+            "/me": self.cmd_mystats,
+            "/sites": self.cmd_sites,
             "/stats": self.cmd_stats,
             "/update": self.cmd_update,
             "/debug": self.cmd_debug,
@@ -70,7 +78,16 @@ class VideoBot:
 
     # ------------------------------------------------------------ helpers
     def tr(self, key: str, **kw) -> str:
-        return t(self.cfg.lang, key, **kw)
+        return t(self._lang_var.get(), key, **kw)
+
+    def user_lang(self, uid: int) -> str:
+        return self.db.get_settings(uid)[0] or self.cfg.lang
+
+    async def _edit(self, event, text: str, rows) -> None:
+        try:
+            await event.edit(text, buttons=rows)
+        except Exception as e:  # "message not modified" etc.
+            log.debug("menu edit skipped: %s", e)
 
     def is_admin(self, uid: int) -> bool:
         return uid in self.cfg.admin_ids
@@ -103,12 +120,30 @@ class VideoBot:
         await self.client.start(bot_token=self.cfg.bot_token)
         me = await self.client.get_me()
         log.info("Started as @%s", me.username)
+        await self._register_commands()
         await self.notify_admins(f"✅ Bot started (@{me.username})")
         if os.getenv("PORT", "").isdigit():  # hosts that insist on an open HTTP port (health check)
             asyncio.create_task(self._health_server(int(os.environ["PORT"])))
         if self.cfg.ytdlp_update_hours > 0:
             asyncio.create_task(self._auto_update_loop())
         await self.client.run_until_disconnected()
+
+    async def _register_commands(self) -> None:
+        """Fill Telegram's blue «Menu» button with the public commands."""
+        try:
+            from telethon.tl.functions.bots import SetBotCommandsRequest
+            from telethon.tl.types import BotCommand, BotCommandScopeDefault
+
+            cmds = [
+                ("start", "🏠 Main menu"), ("settings", "⚙️ Settings"), ("mystats", "📊 My stats"),
+                ("sites", "🌐 Supported sites"), ("help", "❓ Help"), ("dl", "📥 Download a link"),
+            ]
+            await self.client(SetBotCommandsRequest(
+                scope=BotCommandScopeDefault(), lang_code="",
+                commands=[BotCommand(command=c, description=d) for c, d in cmds],
+            ))
+        except Exception as e:
+            log.warning("could not register bot commands: %s", e)
 
     async def _health_server(self, port: int) -> None:
         async def handle(reader, writer):
@@ -157,6 +192,7 @@ class VideoBot:
             return
         sender = await event.get_sender()
         self.db.touch_user(uid, getattr(sender, "first_name", "") or "")
+        self._lang_var.set(self.user_lang(uid))
 
         if text.startswith("/"):
             cmd, _, arg = text.partition(" ")
@@ -171,24 +207,45 @@ class VideoBot:
 
     # ------------------------------------------------------------ commands
     async def cmd_start(self, event, arg: str) -> None:
-        await event.reply(self.tr("start"))
+        sender = await event.get_sender()
+        name = html.escape(getattr(sender, "first_name", "") or "friend")
+        text, rows = ui.main_menu(self.tr, name, self.is_admin(event.sender_id))
+        await event.reply(text, buttons=rows)
 
     async def cmd_help(self, event, arg: str) -> None:
-        await event.reply(self.tr("help", max_mb=self.cfg.max_file_mb))
+        text, rows = ui.help_screen(self.tr, self.cfg.max_file_mb)
+        await event.reply(text, buttons=rows)
+
+    async def cmd_settings(self, event, arg: str) -> None:
+        lang, pref = self.db.get_settings(event.sender_id)
+        text, rows = ui.settings_screen(self.tr, lang or self.cfg.lang, pref)
+        await event.reply(text, buttons=rows)
+
+    async def cmd_mystats(self, event, arg: str) -> None:
+        today, total = self.db.user_stats(event.sender_id)
+        text, rows = ui.stats_screen(self.tr, today, total, self.cfg.daily_limit)
+        await event.reply(text, buttons=rows)
+
+    async def cmd_sites(self, event, arg: str) -> None:
+        text, rows = ui.sites_screen(self.tr)
+        await event.reply(text, buttons=rows)
+
+    def _admin_stats_text(self) -> str:
+        s = self.db.stats()
+        disk = shutil.disk_usage(self.cfg.download_dir)
+        return (
+            "📊 <b>Bot stats</b>\n\n"
+            f"👥 Users: <b>{s['users']}</b>\n"
+            f"⬇️ Downloads: <b>{s['downloads']}</b> (today {s['today']})\n"
+            f"🗂 Cached files: <b>{s['cached']}</b>\n"
+            f"⚙️ Active jobs: <b>{len(self.jobs)}</b>\n"
+            f"💾 Disk free: <b>{fmt_size(disk.free)}</b>"
+        )
 
     async def cmd_stats(self, event, arg: str) -> None:
         if not self.is_admin(event.sender_id):
             return
-        s = self.db.stats()
-        disk = shutil.disk_usage(self.cfg.download_dir)
-        await event.reply(
-            "📊 <b>Stats</b>\n"
-            f"👥 Users: {s['users']}\n"
-            f"⬇️ Downloads: {s['downloads']} (today {s['today']})\n"
-            f"🗂 Cached files: {s['cached']}\n"
-            f"⚙️ Active jobs: {len(self.jobs)}\n"
-            f"💾 Disk free: {fmt_size(disk.free)}"
-        )
+        await event.reply(self._admin_stats_text())
 
     async def cmd_debug(self, event, arg: str) -> None:
         if not self.is_admin(event.sender_id):
@@ -219,17 +276,8 @@ class VideoBot:
     async def cmd_update(self, event, arg: str) -> None:
         if not self.is_admin(event.sender_id):
             return
-        msg = await event.reply("🔄 Updating yt-dlp…")
-        try:
-            changed, old, new = await update_ytdlp()
-        except Exception as e:
-            await msg.edit(f"❌ Update failed:\n<code>{html.escape(str(e))}</code>")
-            return
-        if not changed:
-            await msg.edit(f"✅ Already on the latest version ({html.escape(new)}).")
-            return
-        await msg.edit(f"✅ Updated {html.escape(old)} → {html.escape(new)}. Restarting when idle…")
-        await self._restart_when_idle()
+        msg = await event.reply(self.tr("admin_updating"))
+        await msg.edit(await self._do_update())
 
     # ------------------------------------------------------------ link → quality menu
     async def handle_link(self, event, text: str) -> None:
@@ -282,10 +330,19 @@ class VideoBot:
             "key": f"{info.get('extractor_key', 'x')}:{info.get('id') or url}",
             "options": options or dl.quality_options(info, self.max_bytes),
             "urls": urls,
+            "top": max([k for k in urls if k], default=0) or dl.top_height(info),
         }
         self._purge_pending()
         token = uuid.uuid4().hex[:8]
-        self.pending[token] = Pending(uid, event.chat_id, event.message.id, dl_url, meta, dl_ref)
+        pend = Pending(uid, event.chat_id, event.message.id, dl_url, meta, dl_ref)
+        self.pending[token] = pend
+
+        # user chose a fixed download mode in Settings → skip the quality menu
+        pref = self.db.get_settings(uid)[1]
+        if pref != "ask":
+            mode, height = self._resolve_pref(pref, meta)
+            self._start_job(token, pend, mode, height, msg)
+            return
 
         rows, row = [], []
         for o in meta["options"]:
@@ -308,6 +365,28 @@ class VideoBot:
             ),
             buttons=rows,
         )
+
+    @staticmethod
+    def _resolve_pref(pref: str, meta: dict) -> tuple[str, int | None]:
+        """Turn the saved download mode into (mode, height) for this particular video."""
+        if pref == "mp3":
+            return "audio", None
+        if pref == "best" or not pref.isdigit():
+            return "video", None
+        want, top = int(pref), meta.get("top") or 0
+        if top and top <= want:
+            return "video", None
+        heights = [o["height"] for o in meta["options"] if o["height"]]
+        below = [h for h in heights if h <= want]
+        if below:
+            return "video", max(below)
+        return ("video", min(heights)) if heights else ("video", None)
+
+    def _start_job(self, token: str, pend: Pending, mode: str, height, msg) -> None:
+        self.pending.pop(token, None)
+        job = Job(pend.user_id, threading.Event())
+        self.jobs[token] = job
+        job.task = asyncio.create_task(self.run_job(token, pend, mode, height, msg, job.cancel))
 
     async def _xh_fallback(self, url: str):
         """Use xhamster_api to find the stream, then let yt-dlp read the playlist."""
@@ -342,6 +421,14 @@ class VideoBot:
             return
         kind, token = parts[0], parts[1]
         uid = event.sender_id
+        if not self.is_allowed(uid):
+            await event.answer(self.tr("not_allowed", uid=uid), alert=True)
+            return
+        self._lang_var.set(self.user_lang(uid))
+
+        if kind in ("m", "s", "ad"):
+            await self._on_menu(event, parts, uid)
+            return
 
         if kind == "x":
             job = self.jobs.get(token)
@@ -380,9 +467,84 @@ class VideoBot:
 
         await event.answer()
         msg = await event.get_message()
-        job = Job(uid, threading.Event())
-        self.jobs[token] = job
-        job.task = asyncio.create_task(self.run_job(token, pend, mode, height, msg, job.cancel))
+        self._start_job(token, pend, mode, height, msg)
+
+    # ------------------------------------------------------------ menu navigation
+    async def _on_menu(self, event, parts: list[str], uid: int) -> None:
+        kind, action = parts[0], parts[1]
+        arg = parts[2] if len(parts) > 2 else None
+        is_admin = self.is_admin(uid)
+
+        if kind == "s":  # settings changes
+            lang, pref = self.db.get_settings(uid)
+            toast = None
+            if action == "lang" and arg in ("hi", "en"):
+                self.db.set_setting(uid, "lang", arg)
+                lang = arg
+                self._lang_var.set(arg)
+                toast = self.tr("saved")
+            elif action == "pref" and arg in ui.PREFS:
+                self.db.set_setting(uid, "pref", arg)
+                pref = arg
+                toast = self.tr("saved")
+            await event.answer(toast or "")
+            text, rows = ui.settings_screen(self.tr, lang or self.cfg.lang, pref)
+            await self._edit(event, text, rows)
+            return
+
+        if kind == "ad":  # admin panel
+            if not is_admin:
+                await event.answer(self.tr("admin_only"), alert=True)
+                return
+            await event.answer()
+            if action == "main":
+                await self._edit(event, *ui.admin_screen(self.tr))
+            elif action == "stats":
+                await self._edit(event, *ui.admin_sub(self.tr, self._admin_stats_text()))
+            elif action == "debug":
+                await self._edit(event, *ui.admin_sub(self.tr, self.tr("admin_debug")))
+            elif action == "probe":
+                await self._edit(event, *ui.admin_sub(self.tr, self.tr("admin_probe")))
+            elif action == "update":
+                await self._edit(event, *ui.admin_sub(self.tr, self.tr("admin_updating")))
+                text = await self._do_update()
+                await self._edit(event, *ui.admin_sub(self.tr, text))
+            return
+
+        # kind == "m": main navigation
+        await event.answer()
+        if action == "main":
+            sender = await event.get_sender()
+            name = html.escape(getattr(sender, "first_name", "") or "friend")
+            text, rows = ui.main_menu(self.tr, name, is_admin)
+        elif action == "how":
+            text, rows = ui.how_screen(self.tr, self.cfg.max_file_mb)
+        elif action == "help":
+            text, rows = ui.help_screen(self.tr, self.cfg.max_file_mb)
+        elif action == "sites":
+            text, rows = ui.sites_screen(self.tr)
+        elif action == "settings":
+            lang, pref = self.db.get_settings(uid)
+            text, rows = ui.settings_screen(self.tr, lang or self.cfg.lang, pref)
+        elif action == "stats":
+            today, total = self.db.user_stats(uid)
+            text, rows = ui.stats_screen(self.tr, today, total, self.cfg.daily_limit)
+        elif action == "admin" and is_admin:
+            text, rows = ui.admin_screen(self.tr)
+        else:
+            return
+        await self._edit(event, text, rows)
+
+    async def _do_update(self) -> str:
+        """Update yt-dlp; returns a status text. Restarts the process when idle if it changed."""
+        try:
+            changed, old, new = await update_ytdlp()
+        except Exception as e:
+            return f"❌ Update failed:\n<code>{html.escape(str(e))}</code>"
+        if not changed:
+            return f"✅ Already on the latest version ({html.escape(new)})."
+        asyncio.create_task(self._restart_when_idle())
+        return f"✅ Updated {html.escape(old)} → {html.escape(new)}.\nRestarting when idle…"
 
     # ------------------------------------------------------------ the actual work
     async def run_job(self, token: str, pend: Pending, mode: str, height, msg, cancel) -> None:
