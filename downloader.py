@@ -54,8 +54,9 @@ def _base_opts(cfg: Config, referer: str | None = None) -> dict:
         "retries": 3,
         "socket_timeout": 30,
     }
-    if cfg.cookies_file and Path(cfg.cookies_file).is_file():
-        opts["cookiefile"] = cfg.cookies_file
+    cookies = cfg.active_cookies_file
+    if cookies:
+        opts["cookiefile"] = cookies
     # Browser-like TLS fingerprint: gets past Cloudflare-style bot checks (needs curl_cffi)
     try:
         import curl_cffi  # noqa: F401
@@ -146,8 +147,9 @@ def debug_report(url: str, cfg: Config, referer: str | None = None) -> str:
         cmd += ["--impersonate", "chrome"]
     except Exception:
         pass
-    if cfg.cookies_file and Path(cfg.cookies_file).is_file():
-        cmd += ["--cookies", cfg.cookies_file]
+    cookies = cfg.active_cookies_file
+    if cookies:
+        cmd += ["--cookies", cookies]
     if referer:
         cmd += ["--referer", referer]
     cmd.append(url)

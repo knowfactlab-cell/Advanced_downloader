@@ -77,6 +77,7 @@ class VideoBot:
             "/probe": self.cmd_probe,
             "/setpic": self.cmd_setpic,
             "/setbanner": self.cmd_setbanner,
+            "/setcookies": self.cmd_setcookies,
         }
         self.client.add_event_handler(self.on_message, events.NewMessage(incoming=True))
         self.client.add_event_handler(self.on_callback, events.CallbackQuery())
@@ -266,6 +267,61 @@ class VideoBot:
         ok, err = await asyncio.to_thread(set_profile_photo, self.cfg.bot_token, to_square_jpeg(data))
         await msg.edit(self.tr("pic_ok") if ok else self.tr("pic_fail", err=html.escape(err or "unknown")))
 
+    async def cmd_setcookies(self, event, arg: str) -> None:
+        if not self.is_admin(event.sender_id):
+            return
+        sub = arg.lower().strip()
+        dst = self.cfg.default_cookies_path
+        if sub == "clear":
+            if dst.is_file():
+                dst.unlink()
+                await event.reply("🗑️ Saved <code>cookies.txt</code> deleted.")
+            else:
+                await event.reply("ℹ️ Koi saved <code>cookies.txt</code> nahi mili.")
+            return
+
+        doc_msg = None
+        msgs = [event.message]
+        if getattr(event, "is_reply", False):
+            msgs.append(await event.get_reply_message())
+        for m in msgs:
+            if m and m.document:
+                doc_msg = m
+                break
+
+        if doc_msg is None:
+            active = self.cfg.active_cookies_file
+            status = f"✅ Active: <code>{html.escape(active)}</code>" if active else "❌ Koi cookies file active nahi hai."
+            await event.reply(
+                f"{status}\n\n"
+                "Cookies upload karne ke liye apni <code>cookies.txt</code> file bhejo aur caption mein "
+                "<code>/setcookies</code> likho (ya file par reply karke <code>/setcookies</code> bhejo).\n"
+                "Hatane ke liye: <code>/setcookies clear</code>"
+            )
+            return
+
+        raw = await doc_msg.download_media(file=bytes)
+        if not raw:
+            await event.reply("❌ File download nahi ho paayi.")
+            return
+        try:
+            content = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            await event.reply("❌ Ye valid text/Netscape <code>cookies.txt</code> file nahi lag rahi.")
+            return
+
+        lines = [ln for ln in content.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+        if not lines:
+            await event.reply("❌ File mein koi valid cookie entries nahi mili.")
+            return
+
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(content, encoding="utf-8")
+        note = ""
+        if self.cfg.cookies_file and Path(self.cfg.cookies_file).is_file() and str(dst) != self.cfg.cookies_file:
+            note = f"\n⚠️ Note: <code>COOKIES_FILE</code> env var (<code>{html.escape(self.cfg.cookies_file)}</code>) pehle priority par hai."
+        await event.reply(f"✅ <b>{len(lines)}</b> cookies saved! Turant active ho gayi hain (restart ki zaroorat nahi).{note}")
+
     async def cmd_help(self, event, arg: str) -> None:
         text, rows = ui.help_screen(self.tr, self.cfg.max_file_mb)
         await event.reply(text, buttons=rows)
@@ -359,14 +415,24 @@ class VideoBot:
             if not xh.matches(url):
                 await msg.edit(self.tr("fetch_failed", err=html.escape(dl.clean_error(e))))
                 return
-            log.info("yt-dlp failed for xHamster link (%s) — trying xhamster_api", dl.clean_error(e))
-            try:
-                info, dl_url, dl_ref, urls, options = await self._xh_fallback(url)
-            except Exception as e2:
-                log.warning("xhamster_api fallback failed: %s", e2)
-                err = f"yt-dlp: {dl.clean_error(e)}\nfallback: {dl.clean_error(e2)}"
-                await msg.edit(self.tr("fetch_failed", err=html.escape(err[:400])))
-                return
+            canon = xh.canonical_url(url)
+            info = None
+            if canon != url:
+                try:
+                    log.info("yt-dlp failed on xHamster mirror — retrying canonical %s", canon)
+                    info = await asyncio.to_thread(dl.fetch_info, canon, self.cfg, referer)
+                    dl_url = canon
+                except Exception as e_canon:
+                    log.info("yt-dlp canonical retry failed (%s)", dl.clean_error(e_canon))
+            if info is None:
+                log.info("yt-dlp failed for xHamster link (%s) — trying xh_fallback", dl.clean_error(e))
+                try:
+                    info, dl_url, dl_ref, urls, options = await self._xh_fallback(url)
+                except Exception as e2:
+                    log.warning("xh_fallback failed: %s", e2)
+                    err = f"yt-dlp: {dl.clean_error(e)}\nfallback: {dl.clean_error(e2)}"
+                    await msg.edit(self.tr("fetch_failed", err=html.escape(err[:400])))
+                    return
 
         if info.get("is_live"):
             await msg.edit(self.tr("live"))
@@ -443,30 +509,54 @@ class VideoBot:
         job.task = asyncio.create_task(self.run_job(token, pend, mode, height, msg, job.cancel))
 
     async def _xh_fallback(self, url: str):
-        """Use xhamster_api to find the stream, then let yt-dlp read the playlist."""
-        res = await xh.resolve(url)
-        m3u8, urls, options = res["m3u8"], {}, None
-        if "_TPL_" in m3u8:  # quality placeholder → probe the real ones
-            hmap = await xh.probe_template(m3u8, url)
-            if not hmap:
-                raise RuntimeError("no playable quality found")
-            best = max(hmap)
-            info = await asyncio.to_thread(dl.fetch_info, hmap[best], self.cfg, url)
-            urls = {None: hmap[best], **hmap}
+        """Resolve xHamster streams (HLS m3u8 or direct MP4s) and build download metadata."""
+        cookies = self.cfg.active_cookies_file
+        res = await xh.resolve(url, cookies_file=cookies)
+        ref = res.get("referer") or xh.canonical_url(url)
+        m3u8 = res.get("m3u8")
+        mp4s: dict[int, str] = res.get("mp4s") or {}
+        urls, options, info, dl_url = {}, None, None, None
+
+        if m3u8:
+            try:
+                if "_TPL_" in m3u8:  # quality placeholder → probe the real ones
+                    hmap = await xh.probe_template(m3u8, ref, cookies_file=cookies)
+                    if not hmap:
+                        raise RuntimeError("no playable quality found")
+                    best = max(hmap)
+                    info = await asyncio.to_thread(dl.fetch_info, hmap[best], self.cfg, ref)
+                    urls = {None: hmap[best], **hmap}
+                    options = [{"height": None, "label": f"Best ({dl._tag(best)})", "size": None}]
+                    options += [{"height": h, "label": dl._tag(h), "size": None}
+                                for h in sorted(hmap, reverse=True) if h < best]
+                    dl_url = hmap[best]
+                else:
+                    info = await asyncio.to_thread(dl.fetch_info, m3u8, self.cfg, ref)
+                    dl_url = m3u8
+            except Exception as e_hls:
+                if not mp4s:
+                    raise
+                log.info("xHamster HLS fetch failed (%s) — falling back to direct MP4s", dl.clean_error(e_hls))
+
+        if info is None and mp4s:
+            best = max(mp4s)
+            dl_url = mp4s[best]
+            urls = {None: dl_url, **mp4s}
             options = [{"height": None, "label": f"Best ({dl._tag(best)})", "size": None}]
             options += [{"height": h, "label": dl._tag(h), "size": None}
-                        for h in sorted(hmap, reverse=True) if h < best]
-            dl_url = hmap[best]
-        else:
-            info = await asyncio.to_thread(dl.fetch_info, m3u8, self.cfg, url)
-            dl_url = m3u8
+                        for h in sorted(mp4s, reverse=True) if h < best]
+            info = {"formats": [{"height": h, "vcodec": "h264", "acodec": "aac"} for h in mp4s]}
+
+        if info is None or not dl_url:
+            raise RuntimeError("no playable xHamster stream found")
+
         info.update(
-            title=res["title"] or info.get("title"),
-            uploader=res["uploader"] or info.get("uploader"),
-            duration=res["duration"] or info.get("duration"),
-            extractor_key="XHamsterApi", id=res["id"] or info.get("id"), webpage_url=url,
+            title=res.get("title") or info.get("title"),
+            uploader=res.get("uploader") or info.get("uploader"),
+            duration=res.get("duration") or info.get("duration"),
+            extractor_key="XHamsterFallback", id=res.get("id") or info.get("id"), webpage_url=url,
         )
-        return info, dl_url, url, urls, options
+        return info, dl_url, ref, urls, options
 
     # ------------------------------------------------------------ button presses
     async def on_callback(self, event: events.CallbackQuery.Event) -> None:

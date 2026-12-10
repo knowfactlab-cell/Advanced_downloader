@@ -46,6 +46,18 @@ class Config:
     def session_path(self) -> Path:
         return self.data_dir / "bot"
 
+    @property
+    def default_cookies_path(self) -> Path:
+        return self.data_dir / "cookies.txt"
+
+    @property
+    def active_cookies_file(self) -> str | None:
+        if self.cookies_file and Path(self.cookies_file).is_file():
+            return self.cookies_file
+        if self.default_cookies_path.is_file():
+            return str(self.default_cookies_path)
+        return None
+
 
 def _ensure_dir(path: Path, name: str) -> Path:
     """Create the folder; on read-only hosts fall back to /tmp so the bot still starts."""
